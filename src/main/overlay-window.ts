@@ -8,7 +8,7 @@
 //            a BLACK RECTANGLE on transparent/layered windows.
 //   Linux:   No reliable screen-capture exclusion API exists.
 
-import { BrowserWindow, screen, shell } from 'electron'
+import { desktopCapturer, BrowserWindow, screen, shell } from 'electron'
 import path from 'path'
 import { is } from '@electron-toolkit/utils'
 import { getSetting, setSetting } from '../services/store'
@@ -46,6 +46,25 @@ function showProtectedOverlay(win: BrowserWindow, focus = false): void {
   }
 }
 
+/**
+ * Let the overlay (and only the overlay) capture the computer's own sound, so it
+ * hears the other side of a call through headphones. Loopback is Windows-only here;
+ * elsewhere the request is refused and the overlay falls back to the microphone.
+ */
+function allowSystemSound(overlay: BrowserWindow): void {
+  overlay.webContents.session.setDisplayMediaRequestHandler((request, callback) => {
+    const fromOverlay = !overlay.isDestroyed() && request.frame?.url === overlay.webContents.getURL()
+    if (process.platform !== 'win32' || !fromOverlay) {
+      callback({})
+      return
+    }
+    desktopCapturer
+      .getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } })
+      .then((sources) => callback(sources[0] ? { video: sources[0], audio: 'loopback' } : {}))
+      .catch(() => callback({}))
+  })
+}
+
 export function createOverlayWindow(): BrowserWindow {
   const { width: screenWidth } = screen.getPrimaryDisplay().workAreaSize
 
@@ -81,9 +100,11 @@ export function createOverlayWindow(): BrowserWindow {
       contextIsolation: true,
       webSecurity: true,
       preload: path.join(__dirname, '../preload/index.js'),
-      sandbox: false // Required: @electron-toolkit/preload uses Node APIs in preload
+      sandbox: false, // Required: @electron-toolkit/preload uses Node APIs in preload
+      backgroundThrottling: false // Pause detection needs steady timers while the overlay is hidden
     }
   })
+  allowSystemSound(overlayWindow)
 
   // macOS: set window level above screen saver, excluded from capture
   if (process.platform === 'darwin') {

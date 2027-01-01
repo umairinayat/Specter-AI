@@ -3,8 +3,42 @@ import OpenAI from 'openai'
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions'
 import { OPENROUTER_BASE_URL, OPENROUTER_REFERER, OPENROUTER_TITLE } from '../shared/constants'
 import type { OpenRouterModel } from '../shared/types'
+import { marksCache, type PromptMessage, type Usage } from './prompt-messages'
 
-export type ChatMessage = ChatCompletionMessageParam
+/**
+ * Messages in chat-completions form. Claude and newer OpenAI models cache only up to marked
+ * places; other models cache a repeated start on their own.
+ * https://openrouter.ai/docs/guides/best-practices/prompt-caching
+ */
+export function toChatRequest(messages: PromptMessage[], model: string): Record<string, unknown> {
+  const marks = model.startsWith('openai/') && marksCache(model.slice('openai/'.length))
+  const mark = marks ? { prompt_cache_breakpoint: { mode: 'explicit' } }
+    : model.startsWith('anthropic/') ? { cache_control: { type: 'ephemeral' } }
+      : null
+
+  return {
+    ...(marks ? { prompt_cache_options: { mode: 'explicit' } } : {}),
+    messages: messages.map(({ role, content, image, reusable }) => {
+      const cacheMark = reusable ? mark : null
+      if (!image && !cacheMark) return { role, content }
+      return {
+        role,
+        content: [
+          ...(image ? [{ type: 'image_url', image_url: { url: `data:image/jpeg;base64,${image}` } }] : []),
+          { type: 'text', text: content, ...cacheMark }
+        ]
+      }
+    })
+  }
+}
+
+interface ChatUsage {
+  prompt_tokens?: number
+  completion_tokens?: number
+  prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number } | null
+  /** Dollars, added by OpenRouter. */
+  cost?: number
+}
 
 let client: OpenAI | null = null
 let currentAbortController: AbortController | null = null
@@ -29,10 +63,11 @@ export interface StreamCallbacks {
   onChunk: (content: string) => void
   onDone: () => void
   onError: (error: string) => void
+  onUsage?: (usage: Usage) => void
 }
 
 export async function streamCompletion(
-  messages: ChatMessage[],
+  messages: PromptMessage[],
   model: string,
   apiKey: string,
   callbacks: StreamCallbacks,
@@ -42,10 +77,12 @@ export async function streamCompletion(
   currentAbortController = new AbortController()
 
   try {
+    const { messages: chatMessages, ...cacheOptions } = toChatRequest(messages, model)
     const stream = await ai.chat.completions.create(
       {
+        ...cacheOptions,
         model,
-        messages,
+        messages: chatMessages as ChatCompletionMessageParam[],
         max_tokens: maxTokens,
         stream: true
       },
@@ -56,6 +93,16 @@ export async function streamCompletion(
       const content = chunk.choices?.[0]?.delta?.content
       if (content) {
         callbacks.onChunk(content)
+      }
+      const usage = chunk.usage as ChatUsage | null | undefined
+      if (usage) {
+        callbacks.onUsage?.({
+          promptTokens: usage.prompt_tokens || 0,
+          completionTokens: usage.completion_tokens || 0,
+          cachedTokens: usage.prompt_tokens_details?.cached_tokens || 0,
+          cacheWriteTokens: usage.prompt_tokens_details?.cache_write_tokens || 0,
+          cost: usage.cost
+        })
       }
     }
     callbacks.onDone()

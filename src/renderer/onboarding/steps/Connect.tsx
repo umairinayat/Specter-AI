@@ -1,12 +1,13 @@
-import { useState, useEffect } from 'react'
-import { ArrowRight, ArrowLeft, ExternalLink, Check, Loader2, Terminal, Mic } from 'lucide-react'
+import { useState } from 'react'
+import { ArrowRight, ArrowLeft, ExternalLink, Check, Loader2, Mic } from 'lucide-react'
 import { detectApiKeyType } from '../../../shared/detect-key'
 import { OPENROUTER_KEYS_URL, OPENAI_API_KEYS_URL } from '../../../shared/constants'
-import type { ProviderId } from '../App'
+import { isSubscription, SUBSCRIPTIONS, type AiProvider, type SubscriptionProvider } from '../../../shared/subscriptions'
+import SubscriptionCard from '../../shared/SubscriptionCard'
 
 interface Props {
-  provider: ProviderId
-  onProviderChange: (p: ProviderId) => void
+  provider: AiProvider
+  onProviderChange: (p: AiProvider) => void
   onNext: () => void
   onBack: () => void
 }
@@ -14,8 +15,8 @@ interface Props {
 export default function Connect({ provider, onProviderChange, onNext, onBack }: Props) {
   return (
     <div className="max-w-lg mx-auto px-8 py-8">
-      {provider === 'codex' ? (
-        <CodexConnect onNext={onNext} onBack={onBack} />
+      {isSubscription(provider) ? (
+        <SubscriptionConnect provider={provider} onNext={onNext} onBack={onBack} />
       ) : (
         <KeyConnect
           provider={provider}
@@ -228,62 +229,30 @@ function KeyConnect({ provider, onProviderChange, onNext, onBack }: Props) {
   )
 }
 
-function CodexConnect({ onNext, onBack }: { onNext: () => void; onBack: () => void }) {
-  const [status, setStatus] = useState<{ installed: boolean; loggedInHint: boolean } | null>(null)
+function SubscriptionConnect({ provider, onNext, onBack }: { provider: SubscriptionProvider; onNext: () => void; onBack: () => void }) {
+  const [signedIn, setSignedIn] = useState(false)
+  const [error, setError] = useState<string | null>(null)
 
-  // Persist the provider only when the user continues with a detected CLI.
-  // Persisting on mount strands users who go Back/close with an unusable provider.
-  function handleContinue() {
-    window.specterAPI?.setSetting('aiProvider', 'codex').catch(() => {})
-    onNext()
+  // Saved only when the user continues signed in, so going back never leaves an unusable provider.
+  async function handleContinue() {
+    try {
+      await window.specterAPI.setSetting('aiProvider', provider)
+      onNext()
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to save the provider')
+    }
   }
-
-  useEffect(() => {
-    window.specterAPI?.checkCodex().then(setStatus).catch(() => setStatus({ installed: false, loggedInHint: false }))
-  }, [])
 
   return (
     <>
-      <h2 className="text-lg font-semibold mb-1">Connect Codex</h2>
-      <p className="text-xs text-white/40 mb-6">
-        Specter uses your local Codex CLI login — no API key needed.
+      <h2 className="text-lg font-semibold mb-1">Connect {SUBSCRIPTIONS[provider].label}</h2>
+      <p className="text-xs text-white/40 mb-6">Specter uses the plan you already pay for. No API key needed.</p>
+
+      <SubscriptionCard key={provider} provider={provider} onStatus={setSignedIn} />
+      <p className="text-xs text-white/40 mt-3">
+        Listening to speech needs a separate transcription key. You can add it later in Settings.
       </p>
-
-      <div className="p-4 rounded-xl border border-white/10 bg-white/[0.02]">
-        <div className="flex items-center gap-2 mb-3">
-          <Terminal className="w-4 h-4 text-white/40" />
-          <span className="text-sm font-medium">
-            {status === null ? 'Checking for Codex CLI...' : status.installed ? 'Codex CLI detected' : 'Codex CLI not found'}
-          </span>
-          {status?.installed && <Check className="w-4 h-4 text-green-400" />}
-        </div>
-
-        {status === null && (
-          <div className="flex items-center gap-2 text-xs text-white/40">
-            <Loader2 className="w-3.5 h-3.5 animate-spin" /> Looking for `codex` on your system...
-          </div>
-        )}
-
-        {status !== null && !status.installed && (
-          <div className="text-xs text-white/40 space-y-2">
-            <p>Install it, log in, then come back:</p>
-            <code className="block px-3 py-2 rounded-lg bg-black/40 font-mono text-[11px] text-violet-300">
-              npm install -g @openai/codex
-            </code>
-            <code className="block px-3 py-2 rounded-lg bg-black/40 font-mono text-[11px] text-violet-300">
-              codex login
-            </code>
-          </div>
-        )}
-
-        {status?.installed && (
-          <p className="text-xs text-white/40">
-            {status.loggedInHint
-              ? 'Login detected. Ready to use your ChatGPT plan.'
-              : 'Installed, but login not detected — run `codex login` if your first query fails.'}
-          </p>
-        )}
-      </div>
+      {error && <p className="text-xs text-red-400 mt-2">{error}</p>}
 
       <div className="flex gap-2 mt-6">
         <button
@@ -295,7 +264,7 @@ function CodexConnect({ onNext, onBack }: { onNext: () => void; onBack: () => vo
         </button>
         <button
           onClick={handleContinue}
-          disabled={!status?.installed}
+          disabled={!signedIn}
           className="flex-1 flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl
                      bg-violet-600 hover:bg-violet-500 disabled:opacity-40 disabled:cursor-not-allowed
                      text-sm font-medium transition-colors"

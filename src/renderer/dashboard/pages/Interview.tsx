@@ -4,14 +4,21 @@ import {
   Briefcase, Building2, FileText, Upload, X, Save, Loader2,
   ToggleRight, ToggleLeft, Mic, Sparkles, Trash2, AlertCircle, CheckCircle
 } from 'lucide-react'
+import { extractPdfText } from '../lib/pdf-text'
+import { INTERVIEW_LIMITS } from '../../../shared/constants'
+import type { Playbook } from '../../../shared/types'
+
+type DocumentField = keyof typeof INTERVIEW_LIMITS
 
 interface InterviewState {
   interviewCompany: string
   interviewRole: string
   jobDescription: string
   resumeText: string
+  interviewInstructions: string
   interviewMode: boolean
   autoAnswer: boolean
+  autoAnswerOn: 'question' | 'pause'
 }
 
 const DEFAULT_STATE: InterviewState = {
@@ -19,8 +26,10 @@ const DEFAULT_STATE: InterviewState = {
   interviewRole: '',
   jobDescription: '',
   resumeText: '',
+  interviewInstructions: '',
   interviewMode: false,
-  autoAnswer: false
+  autoAnswer: false,
+  autoAnswerOn: 'question'
 }
 
 /** Extract keywords (words 5+ chars, lowercased, de-duped) for JD↔CV match preview */
@@ -43,10 +52,13 @@ export default function Interview() {
   const [state, setState] = useState<InterviewState>(DEFAULT_STATE)
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
+  const [dirty, setDirty] = useState(false) // edits not yet saved
   const [error, setError] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
   const [uploadError, setUploadError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const [playbooks, setPlaybooks] = useState<Playbook[]>([])
+  const importedPlaybooksRef = useRef(new Set<string>())
 
   useEffect(() => {
     loadInterview()
@@ -55,22 +67,27 @@ export default function Interview() {
   const loadInterview = async () => {
     try {
       const api = window.specterAPI
-      const [company, role, jd, resume, mode, auto] = await Promise.all([
+      const [company, role, jd, resume, instructions, mode, auto, autoOn] = await Promise.all([
         api.getSetting<string>('interviewCompany').catch(() => ''),
         api.getSetting<string>('interviewRole').catch(() => ''),
         api.getSetting<string>('jobDescription').catch(() => ''),
         api.getSetting<string>('resumeText').catch(() => ''),
+        api.getSetting<string>('interviewInstructions').catch(() => ''),
         api.getSetting<boolean>('interviewMode').catch(() => false),
-        api.getSetting<boolean>('autoAnswer').catch(() => false)
+        api.getSetting<boolean>('autoAnswer').catch(() => false),
+        api.getSetting<string>('autoAnswerOn').catch(() => 'question')
       ])
       setState({
         interviewCompany: company || '',
         interviewRole: role || '',
         jobDescription: jd || '',
         resumeText: resume || '',
+        interviewInstructions: instructions || '',
         interviewMode: !!mode,
-        autoAnswer: !!auto
+        autoAnswer: !!auto,
+        autoAnswerOn: autoOn === 'pause' ? 'pause' : 'question'
       })
+      setPlaybooks((await api.getSetting<Playbook[]>('playbooks')) || [])
     } catch (err) {
       console.error('Failed to load interview profile:', err)
     }
@@ -78,6 +95,7 @@ export default function Interview() {
 
   const update = <K extends keyof InterviewState>(key: K, value: InterviewState[K]) => {
     setState(prev => ({ ...prev, [key]: value }))
+    setDirty(true)
   }
 
   const handleSave = useCallback(async () => {
@@ -87,10 +105,22 @@ export default function Interview() {
       const api = window.specterAPI
       await api.setSetting('interviewCompany', state.interviewCompany.slice(0, 500))
       await api.setSetting('interviewRole', state.interviewRole.slice(0, 500))
-      await api.setSetting('jobDescription', state.jobDescription.slice(0, 20000))
-      await api.setSetting('resumeText', state.resumeText.slice(0, 20000))
+      await api.setSetting('jobDescription', state.jobDescription.slice(0, INTERVIEW_LIMITS.jobDescription))
+      await api.setSetting('resumeText', state.resumeText.slice(0, INTERVIEW_LIMITS.resumeText))
+      await api.setSetting('interviewInstructions', state.interviewInstructions.slice(0, INTERVIEW_LIMITS.interviewInstructions))
       await api.setSetting('interviewMode', state.interviewMode)
       await api.setSetting('autoAnswer', state.autoAnswer)
+      await api.setSetting('autoAnswerOn', state.autoAnswerOn)
+      // Imported playbooks now live in the profile; left active, they would be sent
+      // a second time as reference text whose instructions the AI ignores.
+      if (importedPlaybooksRef.current.size > 0) {
+        const current = (await api.getSetting<Playbook[]>('playbooks')) || []
+        const updated = current.map(p => importedPlaybooksRef.current.has(p.id) ? { ...p, isActive: false } : p)
+        await api.setSetting('playbooks', updated)
+        setPlaybooks(updated)
+        importedPlaybooksRef.current.clear()
+      }
+      setDirty(false)
       setSaved(true)
       setTimeout(() => setSaved(false), 2000)
     } catch (err) {
@@ -102,40 +132,37 @@ export default function Interview() {
 
   const handleClear = useCallback(async () => {
     setState(DEFAULT_STATE)
+    setDirty(false)
+    importedPlaybooksRef.current.clear()
     try {
       const api = window.specterAPI
       await api.setSetting('interviewCompany', '')
       await api.setSetting('interviewRole', '')
       await api.setSetting('jobDescription', '')
       await api.setSetting('resumeText', '')
+      await api.setSetting('interviewInstructions', '')
       await api.setSetting('interviewMode', false)
       await api.setSetting('autoAnswer', false)
+      await api.setSetting('autoAnswerOn', 'question')
     } catch (err) {
       console.error('Failed to clear interview profile:', err)
     }
   }, [])
 
-  const extractPdfText = useCallback(async (file: File): Promise<string> => {
-    const pdfjsLib = await import('pdfjs-dist')
-    pdfjsLib.GlobalWorkerOptions.workerSrc = ''
-    const arrayBuffer = await file.arrayBuffer()
-    const pdf = await pdfjsLib.getDocument({
-      data: arrayBuffer,
-      useWorkerFetch: false,
-      isEvalSupported: false,
-      useSystemFonts: true
-    }).promise
-    const pageTexts: string[] = []
-    for (let i = 1; i <= pdf.numPages; i++) {
-      const page = await pdf.getPage(i)
-      const textContent = await page.getTextContent()
-      const pageText = textContent.items
-        .map((item) => ('str' in item ? (item as { str: string }).str : ''))
-        .join(' ')
-      if (pageText.trim()) pageTexts.push(pageText.trim())
-    }
-    return pageTexts.join('\n\n')
+  // The profile only reaches the AI in Interview Mode, so adding a document turns it on.
+  const applyDocument = useCallback((field: DocumentField, text: string) => {
+    const limit = INTERVIEW_LIMITS[field]
+    setState(prev => ({ ...prev, [field]: text.slice(0, limit), interviewMode: true }))
+    setDirty(true)
+    setUploadError(text.length > limit
+      ? `That text is ${text.length} characters. Only the first ${limit} were kept, so check that nothing important is missing.`
+      : null)
   }, [])
+
+  const importPlaybook = useCallback((playbook: Playbook, field: DocumentField) => {
+    applyDocument(field, playbook.content)
+    importedPlaybooksRef.current.add(playbook.id)
+  }, [applyDocument])
 
   const handleFileUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
@@ -150,7 +177,7 @@ export default function Interview() {
           setUploadError('Could not extract text from this PDF. It may be scanned/image-based.')
           return
         }
-        update('resumeText', text.slice(0, 20000))
+        applyDocument('resumeText', text)
       } catch (err) {
         console.error('CV PDF extraction failed:', err)
         setUploadError('Failed to read PDF. The file may be corrupted or password-protected.')
@@ -161,13 +188,13 @@ export default function Interview() {
       const reader = new FileReader()
       reader.onload = (event) => {
         const text = event.target?.result as string
-        update('resumeText', (text || '').slice(0, 20000))
+        applyDocument('resumeText', text || '')
       }
       reader.onerror = () => setUploadError('Failed to read file.')
       reader.readAsText(file)
     }
     if (fileInputRef.current) fileInputRef.current.value = ''
-  }, [extractPdfText])
+  }, [applyDocument])
 
   // JD ↔ CV keyword match preview — proves answers will be grounded
   const match = useMemo(() => {
@@ -180,7 +207,7 @@ export default function Interview() {
     return { covered, missing, pct, total: jdKeys.length }
   }, [state.jobDescription, state.resumeText])
 
-  const hasProfile = !!(state.jobDescription.trim() || state.resumeText.trim())
+  const hasProfile = !!(state.jobDescription.trim() || state.resumeText.trim() || state.interviewInstructions.trim())
 
   return (
     <div className="space-y-6 animate-fade-in">
@@ -205,6 +232,39 @@ export default function Interview() {
           </button>
         </div>
       </div>
+
+      {hasProfile && (dirty || !state.interviewMode) && (
+        <div className="flex items-start gap-2 px-4 py-3 rounded-xl bg-amber-500/10 border border-amber-500/20">
+          <AlertCircle className="w-4 h-4 text-amber-400 mt-0.5 shrink-0" />
+          <p className="text-xs text-amber-300">
+            {!state.interviewMode
+              ? 'Interview Mode is OFF, so your CV, job description, and instructions are not used in answers. Turn it on and save.'
+              : 'You have unsaved changes. Answers keep using the last saved profile until you save.'}
+          </p>
+        </div>
+      )}
+
+      {playbooks.length > 0 && !(state.resumeText && state.jobDescription && state.interviewInstructions) && (
+        <div className="px-4 py-3 rounded-xl bg-white/[0.02] border border-white/5 space-y-2">
+          <p className="text-xs text-white/40">
+            Are your CV, job description, or instructions saved as playbooks? Playbooks are only reference text, and instructions inside them are ignored. Move them here:
+          </p>
+          {playbooks.map(p => (
+            <div key={p.id} className="flex items-center gap-2">
+              <span className="text-xs text-white/70 truncate flex-1" title={p.name}>{p.name}</span>
+              {([['resumeText', 'Use as CV'], ['jobDescription', 'Use as job description'], ['interviewInstructions', 'Use as instructions']] as const).map(([field, label]) => (
+                <button
+                  key={field}
+                  onClick={() => importPlaybook(p, field)}
+                  className="px-2.5 py-1 rounded-lg bg-white/5 text-white/50 text-[11px] hover:bg-white/10 hover:text-white/70 transition-colors"
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Company + Role */}
       <div className="grid grid-cols-2 gap-3">
@@ -246,11 +306,11 @@ export default function Interview() {
           <label className="text-sm text-white/50 flex items-center gap-1.5">
             <FileText className="w-3.5 h-3.5 text-violet-400" /> Job Description
           </label>
-          <span className="text-[10px] text-white/20 font-mono">{state.jobDescription.length}/20000</span>
+          <span className="text-[10px] text-white/20 font-mono">{state.jobDescription.length}/{INTERVIEW_LIMITS.jobDescription}</span>
         </div>
         <textarea
           value={state.jobDescription}
-          onChange={(e) => update('jobDescription', e.target.value.slice(0, 20000))}
+          onChange={(e) => update('jobDescription', e.target.value.slice(0, INTERVIEW_LIMITS.jobDescription))}
           placeholder="Paste the full job posting here — requirements, skills, responsibilities..."
           rows={7}
           className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-sm
@@ -265,11 +325,11 @@ export default function Interview() {
           <label className="text-sm text-white/50 flex items-center gap-1.5">
             <FileText className="w-3.5 h-3.5 text-violet-400" /> Your CV / Resume
           </label>
-          <span className="text-[10px] text-white/20 font-mono">{state.resumeText.length}/20000</span>
+          <span className="text-[10px] text-white/20 font-mono">{state.resumeText.length}/{INTERVIEW_LIMITS.resumeText}</span>
         </div>
         <textarea
           value={state.resumeText}
-          onChange={(e) => update('resumeText', e.target.value.slice(0, 20000))}
+          onChange={(e) => update('resumeText', e.target.value.slice(0, INTERVIEW_LIMITS.resumeText))}
           placeholder="Paste your CV as text, or upload a PDF/TXT below..."
           rows={7}
           className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-sm font-mono
@@ -314,6 +374,25 @@ export default function Interview() {
         )}
       </div>
 
+      {/* Instructions */}
+      <div>
+        <div className="flex items-center justify-between mb-2">
+          <label className="text-sm text-white/50 flex items-center gap-1.5">
+            <Sparkles className="w-3.5 h-3.5 text-violet-400" /> Your Instructions
+          </label>
+          <span className="text-[10px] text-white/20 font-mono">{state.interviewInstructions.length}/{INTERVIEW_LIMITS.interviewInstructions}</span>
+        </div>
+        <textarea
+          value={state.interviewInstructions}
+          onChange={(e) => update('interviewInstructions', e.target.value.slice(0, INTERVIEW_LIMITS.interviewInstructions))}
+          placeholder="How should answers sound? e.g. Keep answers under 4 sentences. Use simple English. Focus on my most recent job."
+          rows={4}
+          className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-3 text-sm
+                     text-white/90 placeholder-white/20 focus:border-violet-500/40
+                     focus:outline-none resize-y min-h-[90px] transition-colors"
+        />
+      </div>
+
       {/* JD ↔ CV match preview */}
       {match && (
         <div className="p-4 rounded-2xl bg-violet-500/5 border border-violet-500/15 space-y-3">
@@ -338,7 +417,7 @@ export default function Interview() {
           )}
           {match.missing.length > 0 && (
             <p className="text-[11px] text-white/30">
-              Missing from CV: {match.missing.slice(0, 12).join(', ')}{match.missing.length > 12 ? '…' : ''} — answers will bridge these generically, never invent experience.
+              Missing from CV: {match.missing.slice(0, 12).join(', ')}{match.missing.length > 12 ? '…' : ''} — answers will say so honestly and use your closest real experience.
             </p>
           )}
         </div>
@@ -363,6 +442,28 @@ export default function Interview() {
           {state.autoAnswer ? <ToggleRight className="w-6 h-6 text-violet-400" /> : <ToggleLeft className="w-6 h-6" />}
         </button>
       </div>
+
+      {state.autoAnswer && (
+        <div className="flex gap-2">
+          {([
+            { value: 'question', label: 'When a question is asked', desc: 'Ignores small talk' },
+            { value: 'pause', label: 'After every pause', desc: 'Also suggests replies to comments. Uses more AI requests' }
+          ] as const).map((option) => (
+            <button
+              key={option.value}
+              onClick={() => update('autoAnswerOn', option.value)}
+              className={`flex-1 px-3 py-2.5 rounded-xl text-sm transition-colors text-left ${
+                state.autoAnswerOn === option.value
+                  ? 'bg-violet-500/20 text-violet-300 border border-violet-500/30'
+                  : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20'
+              }`}
+            >
+              <div className="font-medium">{option.label}</div>
+              <div className="text-[10px] text-white/20 mt-0.5">{option.desc}</div>
+            </button>
+          ))}
+        </div>
+      )}
 
       {/* Actions */}
       <div className="flex items-center gap-3 pt-2">

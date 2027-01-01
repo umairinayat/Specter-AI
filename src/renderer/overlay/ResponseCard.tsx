@@ -4,6 +4,7 @@ import { User, Bot, Copy, Check } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import rehypeSanitize from 'rehype-sanitize'
 import type { Message } from '../../shared/types'
+import { isSubscription } from '../../shared/subscriptions'
 
 interface ResponseCardProps {
   message: Message
@@ -160,7 +161,13 @@ function ResponseCard({ message, isStreaming = false }: ResponseCardProps) {
           <div className="mt-1.5 pt-1.5 border-t border-white/5 flex items-center gap-2 text-[10px] text-white/20">
             <span>{message.tokenCount} tokens</span>
             <span>&middot;</span>
-            <span>${message.cost.toFixed(6)}</span>
+            <span>{isSubscription(message.model?.split('/')[0]) ? 'in your plan' : `$${message.cost.toFixed(6)}`}</span>
+            {message.model && (
+              <>
+                <span>&middot;</span>
+                <span className="truncate">{message.model}</span>
+              </>
+            )}
           </div>
         )}
 

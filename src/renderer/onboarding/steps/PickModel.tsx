@@ -1,9 +1,10 @@
 import { useState, useEffect } from 'react'
 import { ArrowRight, ArrowLeft, Zap, Scale, Gift } from 'lucide-react'
-import type { ProviderId } from '../App'
+import { MODEL_SETTINGS } from '../../../shared/constants'
+import { isSubscription, type AiProvider, type SubscriptionProvider } from '../../../shared/subscriptions'
 
 interface Props {
-  provider: ProviderId
+  provider: AiProvider
   onNext: () => void
   onBack: () => void
 }
@@ -15,7 +16,7 @@ interface Choice {
   icon: typeof Zap
 }
 
-const CURATED: Record<ProviderId, Choice[]> = {
+const CURATED: Record<Exclude<AiProvider, SubscriptionProvider>, Choice[]> = {
   openrouter: [
     { id: 'google/gemini-3-flash-preview', label: 'Fast', desc: 'Ultra-fast responses, great for real-time help', icon: Zap },
     { id: 'anthropic/claude-sonnet-4', label: 'Balanced', desc: 'Top-tier quality and reasoning', icon: Scale },
@@ -25,31 +26,38 @@ const CURATED: Record<ProviderId, Choice[]> = {
     { id: 'gpt-5.5', label: 'Fast', desc: 'Latest fast flagship model', icon: Zap },
     { id: 'gpt-5.5-pro', label: 'Most capable', desc: 'Highest quality, higher cost', icon: Scale },
     { id: 'gpt-5.4-mini', label: 'Cheapest', desc: 'Small, fast, inexpensive', icon: Gift }
-  ],
-  codex: [
-    { id: 'gpt-5.4', label: 'Your plan', desc: 'Uses your ChatGPT/Codex plan login', icon: Zap }
   ]
 }
 
-const MODEL_SETTING: Record<ProviderId, string> = {
-  openrouter: 'selectedModel',
-  openai: 'openaiModel',
-  codex: 'codexModel'
-}
-
 export default function PickModel({ provider, onNext, onBack }: Props) {
-  const choices = CURATED[provider]
-  const [selected, setSelected] = useState<string>(choices[0].id)
+  const [choices, setChoices] = useState<Choice[]>([])
+  const [selected, setSelected] = useState('')
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    setSelected(CURATED[provider][0].id)
+    let current = true
+    const show = (list: Choice[], preferred = list[0]?.id || '') => {
+      if (!current) return
+      setChoices(list)
+      setSelected(preferred)
+    }
+    if (isSubscription(provider)) {
+      window.specterAPI.subscriptionModels(provider)
+        .then((models) => show(
+          models.map((m) => ({ id: m.id, label: m.name, desc: m.description, icon: Zap })),
+          models.find((m) => m.isDefault)?.id
+        ))
+        .catch((err: unknown) => { if (current) setError(err instanceof Error ? err.message : String(err)) })
+    } else {
+      show(CURATED[provider])
+    }
+    return () => { current = false }
   }, [provider])
 
   async function pickAndContinue() {
     setError(null)
     try {
-      await window.specterAPI?.setSetting(MODEL_SETTING[provider], selected)
+      await window.specterAPI?.setSetting(MODEL_SETTINGS[provider], selected)
       onNext()
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : 'Failed to save model')
@@ -70,6 +78,7 @@ export default function PickModel({ provider, onNext, onBack }: Props) {
       </button>
 
       <div className="space-y-3">
+        {choices.length === 0 && !error && <p className="text-xs text-white/40">Loading models...</p>}
         {choices.map((c) => {
           const Icon = c.icon
           const active = selected === c.id
@@ -117,8 +126,9 @@ export default function PickModel({ provider, onNext, onBack }: Props) {
         </button>
         <button
           onClick={pickAndContinue}
+          disabled={!selected}
           className="flex-1 flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl
-                     bg-violet-600 hover:bg-violet-500 text-sm font-medium transition-colors"
+                     bg-violet-600 hover:bg-violet-500 disabled:opacity-40 text-sm font-medium transition-colors"
         >
           Continue <ArrowRight className="w-4 h-4" />
         </button>

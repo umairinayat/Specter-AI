@@ -54,16 +54,20 @@ Think of it as a free, open-source, privacy-first alternative to Cluely.
 
 ### Screen Reading (OCR)
 - Captures your screen on demand via global hotkey
-- Extracts text using Tesseract.js OCR in a worker thread (non-blocking)
+- Sends the screenshot itself to models that can see images
+- For text-only models, extracts text using Tesseract.js OCR in a worker thread (non-blocking)
 - Smart context: sends screen text as part of your AI prompt
 
 ### Live Audio Transcription
 - Records microphone audio in real time via the Web MediaRecorder API
-- Transcribes every 10 seconds using configurable Whisper provider (Groq, OpenAI, or custom endpoint)
+- Transcribes about 0.7 seconds after the speaker pauses, using a configurable Whisper provider (Groq, OpenAI, or custom endpoint)
 - Rolling transcript buffer (last ~60s of conversation) fed into AI context
 
 ### AI Integration
-- Powered by [OpenRouter](https://openrouter.ai) -- access 500+ AI models with one API key
+- [OpenRouter](https://openrouter.ai): 500+ AI models, including Claude, with one API key
+- OpenAI API key
+- Your own subscription instead of a key: **ChatGPT**, **Antigravity** (Google AI plan), or **Cursor / Grok Build**. Install the company's official program ([Codex](https://developers.openai.com/codex/cli), [Antigravity CLI](https://antigravity.google/docs/getting-started?tab=cli), or [Grok Build](https://docs.grok.com/build/overview)), then sign in from Settings. Claude subscriptions cannot be used, because Anthropic does not allow it in other apps
+- Your rules, CV, job description and the chat so far go with every question
 - Streaming responses with real-time token count and cost display
 - Configurable system prompt and model selection
 
@@ -97,12 +101,12 @@ Download the latest release for your platform from the [Releases](https://github
 | Platform | Format |
 |---|---|
 | Windows | `.exe` (NSIS installer) or portable `.exe` |
-| macOS | `.dmg` (Intel & Apple Silicon) |
+| macOS 13 or later | `.dmg` (Intel & Apple Silicon) |
 | Linux | `.AppImage` or `.deb` |
 
 ### Build from Source
 
-**Prerequisites:** Node.js 18+ and npm
+**Prerequisites:** Node.js 22.12+ and npm
 
 ```bash
 # Clone the repository
@@ -127,7 +131,7 @@ npm run build:linux   # Linux
 
 1. **Launch Specter AI** -- the overlay appears in the top-right corner of your screen
 2. **Open Settings** (right-click the system tray icon > Settings, or use the dashboard)
-3. **Enter your OpenRouter API key** -- get one free at [openrouter.ai/keys](https://openrouter.ai/keys)
+3. **Enter your OpenRouter API key** (get one free at [openrouter.ai/keys](https://openrouter.ai/keys)) or an OpenAI key, or sign in with a subscription
 4. **Select a model** -- `google/gemini-flash-1.5` is recommended for speed; `meta-llama/llama-3.1-8b-instruct:free` for free testing
 5. **Use it:**
    - Type a question in the overlay and press Enter
@@ -194,7 +198,8 @@ Microphone -> MediaRecorder API -> Whisper (Groq/OpenAI/custom) -> transcript te
 - **All processing is local** except the AI calls you trigger
 - OCR text and transcript are sent to your chosen AI provider only when you trigger a query
 - **Raw microphone audio is sent to your transcription provider** (Groq / OpenAI / your custom Whisper endpoint) while recording — transcription cannot happen without it
-- **Screenshots are sent to vision-capable models** (OpenRouter vision models, direct OpenAI) when screen context is enabled; text-only backends receive OCR text only
+- **Screenshots are sent to vision-capable models** (OpenRouter vision models, direct OpenAI, subscriptions) when screen context is enabled; text-only models receive OCR text only
+- **Subscriptions** run through each company's own program on your computer. That program stores the sign-in and may keep its own local session files; Specter never sees your password or token
 - No telemetry, no analytics, no data collection, no servers of ours
 - API keys are encrypted locally via Electron `safeStorage` (OS keychain on macOS, DPAPI on Windows, libsecret on Linux) when the OS store is available
 - Conversations, playbooks, and interview profiles are stored locally on your machine — use Clear/Delete controls to remove them

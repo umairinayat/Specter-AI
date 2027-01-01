@@ -23,7 +23,7 @@
     "start": "electron-vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "postinstall": "electron-builder install-app-deps",
+    "postinstall": "install-electron && electron-builder install-app-deps",
     "build:unpack": "npm run build && electron-builder --dir",
     "build:win": "npm run build && electron-builder --win",
     "build:mac": "npm run build && electron-builder --mac",
@@ -34,7 +34,7 @@
   "build": {
     "appId": "com.specter.ai",
     "productName": "Specter AI",
-    "electronVersion": "34.3.1",
+    "electronVersion": "45.8.3",
     "copyright": "Copyright (c) 2026 Specter AI",
     "directories": {
       "output": "dist",
@@ -108,6 +108,7 @@
       "entitlementsInherit": "build-resources/entitlements.mac.plist",
       "extendInfo": {
         "NSMicrophoneUsageDescription": "Specter AI needs microphone access to transcribe meeting audio.",
+        "NSAudioCaptureUsageDescription": "Specter AI captures the screen to read on-screen content. It does not record system audio on macOS.",
         "NSScreenCaptureUsageDescription": "Specter AI needs screen capture access to read on-screen content via OCR."
       }
     },
@@ -168,7 +169,7 @@
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.20",
-    "electron": "^34.3.1",
+    "electron": "^45.8.3",
     "electron-builder": "^25.1.8",
     "electron-vite": "^2.3.0",
     "png-to-ico": "^3.0.1",
@@ -178,5 +179,10 @@
     "typescript": "^5.7.2",
     "vite": "^5.4.11",
     "vitest": "^4.1.11"
+  },
+  "overrides": {
+    "electron-updater": {
+      "semver": "^7.8.6"
+    }
   }
 }

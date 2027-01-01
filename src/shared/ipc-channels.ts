@@ -36,6 +36,14 @@ export const IPC_CHANNELS = {
   MODELS_FETCH: 'models:fetch',
   MODELS_LIST: 'models:list',
 
+  // Subscriptions
+  SUBSCRIPTION_STATUS: 'subscription:status',
+  SUBSCRIPTION_LOGIN: 'subscription:login',
+  SUBSCRIPTION_SIGN_IN_PAGE: 'subscription:sign-in-page',
+  SUBSCRIPTION_CANCEL_LOGIN: 'subscription:cancel-login',
+  SUBSCRIPTION_LOGOUT: 'subscription:logout',
+  SUBSCRIPTION_MODELS: 'subscription:models',
+
   // Hotkeys
   HOTKEY_ASK_AI: 'hotkey:ask-ai',
   HOTKEY_ASK_WITH_SCREENSHOT: 'hotkey:ask-with-screenshot',
@@ -63,7 +71,6 @@ export const IPC_CHANNELS = {
 
   // Onboarding
   ONBOARDING_COMPLETE: 'onboarding:complete',
-  ONBOARDING_CHECK_CODEX: 'onboarding:check-codex',
 
   // Updates
   UPDATE_STATUS: 'update:status',

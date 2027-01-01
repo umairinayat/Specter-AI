@@ -1,6 +1,7 @@
 // Onboarding App — first-run setup wizard for Specter AI
 import { useState } from 'react'
 import { Ghost } from 'lucide-react'
+import type { AiProvider } from '../../shared/subscriptions'
 import Welcome from './steps/Welcome'
 import ChooseProvider from './steps/ChooseProvider'
 import Connect from './steps/Connect'
@@ -14,13 +15,11 @@ declare global {
   }
 }
 
-export type ProviderId = 'openrouter' | 'openai' | 'codex'
-
 const STEP_COUNT = 6
 
 export default function App() {
   const [step, setStep] = useState(0)
-  const [provider, setProvider] = useState<ProviderId>('openrouter')
+  const [provider, setProvider] = useState<AiProvider>('openrouter')
 
   const next = () => setStep((s) => Math.min(s + 1, STEP_COUNT - 1))
   const back = () => setStep((s) => Math.max(s - 1, 0))

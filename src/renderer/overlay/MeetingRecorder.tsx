@@ -1,11 +1,11 @@
-// MeetingRecorder — captures microphone audio during meetings/interviews,
-// transcribes via Whisper (Groq), and sends transcript to AI for an answer.
-// Uses getUserMedia (microphone): reliably captures the user's voice and picks
-// up nearby speaker audio. Note: this is NOT system/loopback capture — remote
-// meeting audio played only through headphones will not be recorded.
+// MeetingRecorder — records a meeting or interview, transcribes it via Whisper,
+// and sends the transcript to the AI for an answer. Listens to the source chosen
+// in Settings: the computer's own sound (works with headphones) or the microphone.
 
 import { useState, useRef, useCallback, useEffect } from 'react'
 import { Radio, Square, Loader2 } from 'lucide-react'
+import { openListeningStream } from './audio-source'
+import type { UserSettings } from '../../shared/types'
 
 /** MIME type preference for MediaRecorder */
 function getPreferredMimeType(): string {
@@ -72,7 +72,7 @@ export default function MeetingRecorder({ onTranscriptReady, disabled, compact, 
     return `${m.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`
   }
 
-  /** Start recording audio via microphone (getUserMedia) */
+  /** Start recording from the chosen audio source */
   const startRecording = useCallback(async () => {
     setError(null)
 
@@ -88,15 +88,13 @@ export default function MeetingRecorder({ onTranscriptReady, disabled, compact, 
     }
 
     try {
-      // Use microphone — reliably captures the user's voice and picks up
-      // meeting audio from speakers in the room
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          sampleRate: 16000
-        }
-      })
+      // "Both" records the other side only: the last question must not be the user's own.
+      const listenTo = await window.specterAPI?.getSetting<UserSettings['listenTo']>('listenTo')
+      const requested = listenTo === 'mic' ? 'mic' : 'system'
+      const { stream, source } = await openListeningStream(requested)
+      if (source !== requested) {
+        setError('Could not capture the computer sound, so the microphone is being used instead.')
+      }
 
       mediaStreamRef.current = stream
       chunksRef.current = []

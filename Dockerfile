@@ -10,7 +10,7 @@
 # Output: dist/*.AppImage, dist/*.deb
 # ─────────────────────────────────────────────────────────────
 
-FROM node:20-bookworm AS builder
+FROM node:22-bookworm AS builder
 
 # electron-builder needs these for AppImage + deb packaging
 RUN apt-get update && apt-get install -y --no-install-recommends \

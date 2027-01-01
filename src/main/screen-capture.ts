@@ -286,7 +286,7 @@ function cropImageBuffer(
   }
 }
 
-function toJpegBase64(pngBuffer: Buffer, maxWidth = 1600, quality = 82): string {
+function toJpegBase64(pngBuffer: Buffer, maxWidth = 1920, quality = 82): string {
   let img = nativeImage.createFromBuffer(pngBuffer)
   if (img.isEmpty()) {
     return pngBuffer.toString('base64')
@@ -304,7 +304,8 @@ function toJpegBase64(pngBuffer: Buffer, maxWidth = 1600, quality = 82): string 
   return jpeg.toString('base64')
 }
 
-export async function captureScreenText(activeWindowOnly = false): Promise<ScreenCaptureResult> {
+/** @param readText Turn off when the image itself is sent: reading the text takes seconds. */
+export async function captureScreenText(activeWindowOnly = false, readText = true): Promise<ScreenCaptureResult> {
   if (isCapturing) {
     throw new Error('Screen capture already in progress')
   }
@@ -335,10 +336,12 @@ export async function captureScreenText(activeWindowOnly = false): Promise<Scree
     if (wasVisible) restoreOverlay()
 
     let text = ''
-    try {
-      text = await ocrInWorker(imgBuffer)
-    } catch (err) {
-      console.warn('[Specter] OCR failed (screenshot will still be sent):', err)
+    if (readText) {
+      try {
+        text = await ocrInWorker(imgBuffer)
+      } catch (err) {
+        console.warn('[Specter] OCR failed (screenshot will still be sent):', err)
+      }
     }
 
     return {

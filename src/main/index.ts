@@ -7,7 +7,9 @@ import { registerHotkeys, unregisterAllHotkeys } from './hotkey-manager'
 import { registerIpcHandlers } from './ipc-handlers'
 import { createOnboardingWindow, getOnboardingWindow } from './onboarding-window'
 import { initUpdater } from './updater'
+import { registerSubscriptionHandlers, stopSubscriptions, warmUpSubscription } from './subscriptions'
 import { getSetting } from '../services/store'
+import { isSubscription } from '../shared/subscriptions'
 
 // Catch unhandled errors globally — prevents crash from spawn ENOENT (e.g. missing sox)
 process.on('uncaughtException', (err) => {
@@ -66,6 +68,8 @@ app.whenReady().then(() => {
 
   // Register IPC handlers
   registerIpcHandlers(overlay)
+  registerSubscriptionHandlers()
+  warmUpSubscription()
 
   // Register global hotkeys
   registerHotkeys(overlay)
@@ -91,7 +95,7 @@ app.whenReady().then(() => {
   const hasProviderConfig =
     !!getSetting<string>('openrouterApiKey') ||
     !!getSetting<string>('openaiApiKey') ||
-    getSetting<'openrouter' | 'openai' | 'codex'>('aiProvider') === 'codex'
+    isSubscription(getSetting('aiProvider'))
   if (!onboarded && !hasProviderConfig) {
     overlay.hide()
     createOnboardingWindow()
@@ -126,6 +130,7 @@ app.on('second-instance', () => {
 app.on('will-quit', () => {
   unregisterAllHotkeys()
   destroyTray()
+  stopSubscriptions()
 })
 
 // Don't quit when all windows are closed (keep tray alive)

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { buildSystemPrompt, buildUserMessage, isQuestionLike, extractLastQuestion } from '../src/services/context-builder'
+import { buildDocuments, buildSystemPrompt, isQuestionLike, extractLastQuestion } from '../src/services/context-builder'
 
 describe('interview grounding', () => {
   it('detects questions', () => {
@@ -18,11 +18,12 @@ describe('interview grounding', () => {
     expect(sys).toContain('JOB DESCRIPTION')
     expect(sys).toContain('Stripe')
   })
-  it('orders JD before screen content, skips when off', () => {
-    const on = buildUserMessage({ screenText: 'code', transcript: 'hi', userQuery: 'q', interviewCompany: 'Stripe', interviewRole: 'BE', jobDescription: 'JD', resumeText: 'CV', interviewMode: true })
-    expect(on.indexOf('[JOB DESCRIPTION]')).toBeLessThan(on.indexOf('[SCREEN CONTENT]'))
-    expect(on).toContain('[MY RESUME]')
-    const off = buildUserMessage({ screenText: 'x', transcript: '', interviewMode: false })
-    expect(off).not.toContain('[JOB DESCRIPTION]')
+  it('sends the documents and playbooks, but no profile when interview mode is off', () => {
+    const profile = { company: 'Stripe', role: 'BE', jobDescription: 'JD', resumeText: 'CV' }
+    const playbooks = [{ id: 'p', name: 'Pricing', content: 'Plan A', isActive: true, createdAt: 0 }]
+    expect(buildDocuments({ ...profile, interviewMode: true }, playbooks))
+      .toBe('[TARGET ROLE]\nBE at Stripe\n\n[JOB DESCRIPTION]\nJD\n\n[MY RESUME]\nCV\n\n[PLAYBOOK: Pricing]\nPlan A')
+    expect(buildDocuments({ ...profile, interviewMode: false }, playbooks)).toBe('[PLAYBOOK: Pricing]\nPlan A')
+    expect(buildDocuments({ interviewMode: false })).toBe('')
   })
 })

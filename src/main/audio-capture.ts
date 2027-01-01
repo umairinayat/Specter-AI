@@ -3,6 +3,7 @@
 // This module receives audio buffers via IPC and sends them to a Whisper-compatible API.
 
 import { getSetting } from '../services/store'
+import { addToTranscript, type Speaker } from '../services/transcript'
 
 let transcriptBuffer = ''
 
@@ -39,6 +40,10 @@ const MIME_TO_EXT: Record<string, string> = {
 
 // Request timeout for Whisper API calls (30 seconds)
 const WHISPER_REQUEST_TIMEOUT_MS = 30_000
+
+// Longest wait before retrying speech the service refused as too many requests.
+// Later than this, an answer is no longer useful in a live conversation.
+const MAX_RETRY_WAIT_MS = 8_000
 
 // Whisper endpoint configs
 const WHISPER_ENDPOINTS = {
@@ -186,9 +191,10 @@ function getWhisperConfig(): { url: string; model: string; apiKey: string } | nu
  *
  * @param audioBuffer - Raw audio data (webm/opus from MediaRecorder, or WAV)
  * @param mimeType - MIME type of the audio data (e.g. 'audio/webm;codecs=opus', 'audio/wav')
- * @returns The transcribed text, or empty string on failure
+ * @param speaker - Who is talking, when known
+ * @returns The transcribed text, or empty string if there was none
  */
-export async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Promise<string> {
+export async function transcribeAudio(audioBuffer: Buffer, mimeType: string, speaker?: Speaker): Promise<string> {
   const config = getWhisperConfig()
   if (!config) {
     const check = checkWhisperConfig()
@@ -238,7 +244,7 @@ export async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Pr
         formData.append('language', language)
       }
 
-      const response = await fetch(config.url, {
+      const send = () => fetch(config.url, {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${config.apiKey}`
@@ -246,12 +252,21 @@ export async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Pr
         body: formData,
         signal: abortController.signal
       })
+      let response = await send()
+      if (response.status === 429) {
+        // Dropping this audio could lose the question, so wait as told and try once more.
+        const waitMs = (Number(response.headers.get('retry-after')) || 2) * 1000
+        if (waitMs <= MAX_RETRY_WAIT_MS) {
+          await new Promise((resolve) => setTimeout(resolve, waitMs))
+          response = await send()
+        }
+      }
 
       if (response.ok) {
         const data = await response.json() as { text?: string }
         const text = typeof data.text === 'string' ? data.text.trim() : ''
         if (text) {
-          appendTranscript(text)
+          appendTranscript(text, undefined, speaker)
           return text
         }
         return ''
@@ -266,9 +281,7 @@ export async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Pr
           throw new Error('Audio chunk too large for Whisper API. Try a shorter recording interval.')
         }
         if (response.status === 429) {
-          // Rate limit — not a fatal error, just skip this chunk
-          console.warn('[Specter] Whisper rate limited, skipping chunk')
-          return ''
+          throw new Error('Transcription limit reached, so some speech was missed. Wait a minute or use another provider in Settings.')
         }
 
         throw new Error(`Whisper API error ${response.status}: ${response.statusText}`)
@@ -287,14 +300,14 @@ export async function transcribeAudio(audioBuffer: Buffer, mimeType: string): Pr
   }
 }
 
-export function appendTranscript(text: string, maxLength: number = resolveTranscriptLimit()): void {
+export function appendTranscript(
+  text: string,
+  maxLength: number = resolveTranscriptLimit(),
+  speaker?: Speaker
+): void {
   // Sanitize: only allow printable characters in transcript
   const sanitized = text.replace(/[^\x20-\x7E\u00A0-\uFFFF\n\r\t]/g, '')
-  transcriptBuffer += ' ' + sanitized
-  // Keep rolling buffer within max length (tail = most recent conversation)
-  if (transcriptBuffer.length > maxLength) {
-    transcriptBuffer = transcriptBuffer.slice(-maxLength)
-  }
+  transcriptBuffer = addToTranscript(transcriptBuffer, sanitized, speaker, maxLength)
 }
 
 export function getTranscript(): string {

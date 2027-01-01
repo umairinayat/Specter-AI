@@ -1,4 +1,5 @@
 // App-wide constants for Specter AI
+import type { AiProvider } from './subscriptions'
 
 export const APP_NAME = 'Specter AI'
 export const APP_ID = 'com.specter.ai'
@@ -95,13 +96,26 @@ export const DEFAULT_MODELS = [
   }
 ]
 
+/** Longest text accepted for each interview profile field, in characters. */
+export const INTERVIEW_LIMITS = {
+  jobDescription: 20000,
+  resumeText: 40000,
+  interviewInstructions: 20000
+} as const
+
 export const DEFAULT_SETTINGS = {
-  aiProvider: 'openrouter' as 'openrouter' | 'openai' | 'codex',
+  aiProvider: 'openrouter' as AiProvider,
   openrouterApiKey: '',
   selectedModel: 'google/gemini-3-flash-preview',
   openaiApiKey: '',
   openaiModel: 'gpt-5.5',
-  codexModel: 'gpt-5.4',
+  codexModel: 'gpt-6.2-sol',
+  antigravityModel: '',
+  grokModel: '',
+  // Smart routing: a fast model answers first and hands hard questions to the selected model
+  smartRouting: false,
+  openrouterFastModel: 'google/gemini-3-flash-preview',
+  openaiFastModel: 'gpt-5.4-mini',
   overlayOpacity: 0.85,
   overlayPosition: { x: -1, y: -1 }, // -1 means auto-position
   overlaySize: { width: 420, height: 600 },
@@ -112,6 +126,8 @@ export const DEFAULT_SETTINGS = {
   systemPrompt: DEFAULT_SYSTEM_PROMPT,
   language: 'en',
   theme: 'dark' as const,
+  // What the overlay listens to: the computer's own sound (calls), the microphone, or both
+  listenTo: 'system' as 'system' | 'mic' | 'both',
   // Whisper / audio transcription settings
   whisperProvider: 'groq' as 'groq' | 'openai' | 'custom',
   whisperApiKey: '',        // separate key for Whisper (Groq key or OpenAI key)
@@ -126,9 +142,20 @@ export const DEFAULT_SETTINGS = {
   interviewRole: '',
   jobDescription: '',
   resumeText: '',
+  interviewInstructions: '',
   interviewMode: false,
-  autoAnswer: false
+  autoAnswer: false,
+  autoAnswerOn: 'question' as 'question' | 'pause'
 }
+
+/** The setting that holds the chosen model of each AI provider. */
+export const MODEL_SETTINGS = {
+  openrouter: 'selectedModel',
+  openai: 'openaiModel',
+  codex: 'codexModel',
+  antigravity: 'antigravityModel',
+  grok: 'grokModel'
+} as const satisfies Record<AiProvider, keyof typeof DEFAULT_SETTINGS>
 
 export const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1'
 export const OPENROUTER_KEYS_URL = 'https://openrouter.ai/keys'
@@ -139,5 +166,4 @@ export const OPENAI_API_BASE_URL = 'https://api.openai.com/v1'
 export const OPENAI_API_KEYS_URL = 'https://platform.openai.com/api-keys'
 export const OPENAI_API_PRICING_URL = 'https://developers.openai.com/api/docs/pricing'
 
-export const CHATGPT_CODEX_URL = 'https://chatgpt.com/codex'
 export const CHATGPT_PRICING_URL = 'https://chatgpt.com/pricing'

@@ -2,19 +2,16 @@
 // Framed, centered, normal window (mirrors dashboard-window.ts patterns).
 // Registers its own IPC handlers because the wizard owns its lifecycle:
 //   onboarding:complete     → mark onboarded (unless skipped), close, show overlay
-//   onboarding:check-codex  → detect local Codex CLI install/login
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import path from 'path'
 import { is } from '@electron-toolkit/utils'
 import { setSetting } from '../services/store'
 import { IPC_CHANNELS } from '../shared/ipc-channels'
 import { showOverlay } from './overlay-window'
-import { checkCodexInstalled } from './codex-detect'
 
 let onboardingWindow: BrowserWindow | null = null
 let handlersRegistered = false
 let isQuitting = false
-let codexCheckInFlight: Promise<{ installed: boolean; loggedInHint: boolean }> | null = null
 
 function registerOnboardingHandlers(): void {
   if (handlersRegistered) return
@@ -29,15 +26,6 @@ function registerOnboardingHandlers(): void {
       setSetting('onboardingComplete', true)
     }
     closeOnboardingWindow()
-  })
-
-  ipcMain.handle(IPC_CHANNELS.ONBOARDING_CHECK_CODEX, () => {
-    if (!codexCheckInFlight) {
-      codexCheckInFlight = checkCodexInstalled().finally(() => {
-        codexCheckInFlight = null
-      })
-    }
-    return codexCheckInFlight
   })
 }
 

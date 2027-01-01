@@ -87,7 +87,7 @@ export default function App() {
       <main className="dashboard-content flex-1 overflow-y-auto">
         <div className="max-w-3xl mx-auto px-8 py-8">
           {activePage === 'interview' && <InterviewPage />}
-          {activePage === 'settings' && <SettingsPage />}
+          {activePage === 'settings' && <SettingsPage onOpenModels={() => setActivePage('models')} />}
           {activePage === 'models' && <ModelsPage />}
           {activePage === 'playbooks' && <PlaybooksPage />}
           {activePage === 'history' && <HistoryPage />}

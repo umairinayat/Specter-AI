@@ -1,5 +1,6 @@
 // OpenAI API client — uses OpenAI Platform API credits.
 import { OPENAI_API_BASE_URL } from '../shared/constants'
+import { marksCache, type PromptMessage, type Usage } from './prompt-messages'
 
 let currentAbortController: AbortController | null = null
 
@@ -7,57 +8,56 @@ export interface OpenAIStreamCallbacks {
   onChunk: (content: string) => void
   onDone: () => void
   onError: (error: string) => void
+  onUsage?: (usage: Usage) => void
 }
 
-interface ResponseInputContent {
-  type: 'input_text' | 'input_image'
-  text?: string
-  image_url?: string
+interface ResponseUsage {
+  input_tokens?: number
+  output_tokens?: number
+  input_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number } | null
 }
 
-interface ResponseInputMessage {
-  role: 'user' | 'assistant'
-  content: string | ResponseInputContent[]
-}
+// GPT-6 Sol models always reason (the API rejects effort 'none'), and reasoning
+// counts toward the output limit. Keep it short for live use, and leave room so
+// the visible answer is not cut off.
+const ALWAYS_REASONS = /^gpt-6(?:\.\d+)?-sol\b/
+const REASONING_HEADROOM_TOKENS = 6000
 
 /**
- * Build a Responses-API request body that preserves role structure.
- * The system prompt goes in `instructions`; conversation turns go in `input`.
- * An optional screenshot is attached to the latest user turn as `input_image`.
+ * Build a Responses-API request body.
+ * The rules go in a developer message at the start and not in `instructions`: from GPT-6.2 on,
+ * `instructions` are billed at the full price every time, while a repeated start is cached.
+ * https://developers.openai.com/api/docs/guides/prompt-caching
  */
 export function buildResponsesRequest(
-  messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>,
+  messages: PromptMessage[],
   model: string,
-  maxOutputTokens: number,
-  imageBase64?: string
+  maxOutputTokens: number
 ): Record<string, unknown> {
-  const instructions = messages.find((m) => m.role === 'system')?.content || undefined
-  const turns = messages.filter((m) => m.role !== 'system')
-
-  const input: ResponseInputMessage[] = turns.map((m) => ({
-    role: m.role === 'assistant' ? 'assistant' : 'user',
-    content: m.content
-  }))
-
-  if (imageBase64) {
-    const lastUser = [...input].reverse().find((m) => m.role === 'user')
-    const imagePart: ResponseInputContent = {
-      type: 'input_image',
-      image_url: `data:image/jpeg;base64,${imageBase64}`
+  const marks = marksCache(model)
+  const input = messages.map(({ role, content, image, reusable }) => {
+    if (role === 'assistant') return { role, content }
+    return {
+      role: role === 'system' ? 'developer' : 'user',
+      content: [
+        ...(image ? [{ type: 'input_image', image_url: `data:image/jpeg;base64,${image}` }] : []),
+        {
+          type: 'input_text',
+          text: content,
+          ...(marks && reusable ? { prompt_cache_breakpoint: { mode: 'explicit' } } : {})
+        }
+      ]
     }
-    if (lastUser) {
-      const text = typeof lastUser.content === 'string' ? lastUser.content : ''
-      lastUser.content = [{ type: 'input_text', text }, imagePart]
-    } else {
-      input.push({ role: 'user', content: [{ type: 'input_text', text: '' }, imagePart] })
-    }
-  }
+  })
 
   return {
     model,
-    ...(instructions ? { instructions } : {}),
     input,
-    max_output_tokens: maxOutputTokens,
+    // Marked places only, so the changing question is never charged as a cache write.
+    ...(marks ? { prompt_cache_options: { mode: 'explicit' } } : { prompt_cache_key: 'specter' }),
+    ...(ALWAYS_REASONS.test(model)
+      ? { reasoning: { effort: 'low' }, max_output_tokens: maxOutputTokens + REASONING_HEADROOM_TOKENS }
+      : { max_output_tokens: maxOutputTokens }),
     stream: true,
     // Do not persist prompts/completions on OpenAI's side.
     store: false
@@ -88,6 +88,15 @@ export function handleEvent(eventType: string, data: unknown, callbacks: OpenAIS
   }
 
   if (eventType === 'response.completed') {
+    const usage = (record.response as { usage?: ResponseUsage } | undefined)?.usage
+    if (usage) {
+      callbacks.onUsage?.({
+        promptTokens: usage.input_tokens || 0,
+        completionTokens: usage.output_tokens || 0,
+        cachedTokens: usage.input_tokens_details?.cached_tokens || 0,
+        cacheWriteTokens: usage.input_tokens_details?.cache_write_tokens || 0
+      })
+    }
     callbacks.onDone()
     return true
   }
@@ -149,12 +158,11 @@ export function processSseBlock(block: string, callbacks: OpenAIStreamCallbacks)
 }
 
 export async function streamOpenAICompletion(
-  messages: Array<{ role: 'user' | 'assistant' | 'system'; content: string }>,
+  messages: PromptMessage[],
   model: string,
   apiKey: string,
   callbacks: OpenAIStreamCallbacks,
-  maxOutputTokens = 1500,
-  imageBase64?: string
+  maxOutputTokens = 1500
 ): Promise<void> {
   currentAbortController = new AbortController()
 
@@ -177,11 +185,12 @@ export async function streamOpenAICompletion(
       if (!settled) callbacks.onChunk(content)
     },
     onDone: finishOk,
-    onError: finishErr
+    onError: finishErr,
+    onUsage: callbacks.onUsage
   }
 
   try {
-    const body = buildResponsesRequest(messages, model, maxOutputTokens, imageBase64)
+    const body = buildResponsesRequest(messages, model, maxOutputTokens)
     if ((body.input as unknown[]).length === 0) {
       finishErr('Nothing to send to OpenAI.')
       return

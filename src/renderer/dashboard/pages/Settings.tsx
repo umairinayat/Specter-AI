@@ -4,14 +4,16 @@ import {
   Key, Eye, EyeOff, Keyboard, Monitor, Sliders, MessageSquare,
   Save, RotateCcw, CheckCircle, AlertCircle, Loader2, Mic, Code2, ExternalLink
 } from 'lucide-react'
+import { isSubscription, SUBSCRIPTIONS, type AiProvider } from '../../../shared/subscriptions'
+import ProviderPicker from '../../shared/ProviderPicker'
+import SubscriptionCard from '../../shared/SubscriptionCard'
 import { OPENAI_API_KEYS_URL, OPENAI_API_PRICING_URL, OPENROUTER_KEYS_URL } from '../../../shared/constants'
 
 interface SettingsState {
-  aiProvider: 'openrouter' | 'openai' | 'codex'
+  aiProvider: AiProvider
   openrouterApiKey: string
   openaiApiKey: string
   openaiModel: string
-  codexModel: string
   overlayOpacity: number
   autoCapture: boolean
   autoCaptureInterval: number
@@ -27,6 +29,7 @@ interface SettingsState {
   }
   // Whisper / audio transcription
   whisperProvider: 'groq' | 'openai' | 'custom'
+  listenTo: 'system' | 'mic' | 'both'
   whisperApiKey: string
   whisperApiUrl: string
   whisperModel: string
@@ -39,7 +42,6 @@ const DEFAULT_STATE: SettingsState = {
   openrouterApiKey: '',
   openaiApiKey: '',
   openaiModel: 'gpt-5.5',
-  codexModel: 'gpt-5.4',
   overlayOpacity: 0.85,
   autoCapture: false,
   autoCaptureInterval: 30,
@@ -54,6 +56,7 @@ const DEFAULT_STATE: SettingsState = {
     screenshotAsk: 'CommandOrControl+Shift+Return'
   },
   whisperProvider: 'groq',
+  listenTo: 'system',
   whisperApiKey: '',
   whisperApiUrl: '',
   whisperModel: '',
@@ -61,7 +64,11 @@ const DEFAULT_STATE: SettingsState = {
   smartCrop: false
 }
 
-export default function Settings() {
+interface Props {
+  onOpenModels: () => void
+}
+
+export default function Settings({ onOpenModels }: Props) {
   const [settings, setSettings] = useState<SettingsState>(DEFAULT_STATE)
   const [showApiKey, setShowApiKey] = useState(false)
   const [showOpenAIKey, setShowOpenAIKey] = useState(false)
@@ -89,7 +96,6 @@ export default function Settings() {
         openrouterApiKey: all.openrouterApiKey || '',
         openaiApiKey: all.openaiApiKey || '',
         openaiModel: all.openaiModel || 'gpt-5.5',
-        codexModel: all.codexModel || 'gpt-5.4',
         overlayOpacity: all.overlayOpacity || 0.85,
         autoCapture: all.autoCapture || false,
         autoCaptureInterval: all.autoCaptureInterval || 30,
@@ -99,6 +105,7 @@ export default function Settings() {
         theme: all.theme || 'dark',
         hotkeys: all.hotkeys || DEFAULT_STATE.hotkeys,
         whisperProvider: all.whisperProvider || 'groq',
+        listenTo: all.listenTo || 'system',
         whisperApiKey: all.whisperApiKey || '',
         whisperApiUrl: all.whisperApiUrl || '',
         whisperModel: all.whisperModel || '',
@@ -119,7 +126,6 @@ export default function Settings() {
       await api.setSetting('openrouterApiKey', settings.openrouterApiKey)
       await api.setSetting('openaiApiKey', settings.openaiApiKey)
       await api.setSetting('openaiModel', settings.openaiModel)
-      await api.setSetting('codexModel', settings.codexModel)
       await api.setSetting('overlayOpacity', settings.overlayOpacity)
       await api.setSetting('autoCapture', settings.autoCapture)
       await api.setSetting('autoCaptureInterval', settings.autoCaptureInterval)
@@ -129,6 +135,7 @@ export default function Settings() {
       await api.setSetting('theme', settings.theme)
       await api.setSetting('hotkeys', settings.hotkeys)
       await api.setSetting('whisperProvider', settings.whisperProvider)
+      await api.setSetting('listenTo', settings.listenTo)
       await api.setSetting('whisperApiKey', settings.whisperApiKey)
       await api.setSetting('whisperApiUrl', settings.whisperApiUrl)
       await api.setSetting('whisperModel', settings.whisperModel)
@@ -252,27 +259,7 @@ export default function Settings() {
           <Code2 className="w-4 h-4 text-violet-400" />
           <h3 className="text-sm font-medium">AI Backend</h3>
         </div>
-        <div className="flex gap-2">
-          {([
-            { value: 'openrouter', label: 'OpenRouter', desc: 'API key' },
-            { value: 'openai', label: 'OpenAI API', desc: 'GPT credits' },
-            { value: 'codex', label: 'Codex Plan', desc: 'ChatGPT login' }
-          ] as const).map((provider) => (
-            <button
-              key={provider.value}
-              type="button"
-              onClick={() => updateSetting('aiProvider', provider.value)}
-              className={`flex-1 px-3 py-2.5 rounded-xl text-sm transition-colors text-left ${
-                settings.aiProvider === provider.value
-                  ? 'bg-violet-500/20 text-violet-300 border border-violet-500/30'
-                  : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20'
-              }`}
-            >
-              <div className="font-medium">{provider.label}</div>
-              <div className="text-[10px] text-white/20 mt-0.5">{provider.desc}</div>
-            </button>
-          ))}
-        </div>
+        <ProviderPicker value={settings.aiProvider} onChange={(provider) => updateSetting('aiProvider', provider)} />
       </section>
 
       {settings.aiProvider === 'openrouter' && (
@@ -407,29 +394,27 @@ export default function Settings() {
         </section>
       )}
 
-      {settings.aiProvider === 'codex' && (
+      {isSubscription(settings.aiProvider) && (
         <section className="space-y-4">
           <div className="flex items-center gap-2 text-white/60">
-            <Code2 className="w-4 h-4 text-violet-400" />
-            <h3 className="text-sm font-medium">Codex Plan</h3>
+            <Key className="w-4 h-4 text-violet-400" />
+            <h3 className="text-sm font-medium">{SUBSCRIPTIONS[settings.aiProvider].label} subscription</h3>
           </div>
-          <div className="rounded-xl bg-white/[0.03] border border-white/10 p-4 space-y-4">
-            <div>
-              <label className="text-sm text-white/50 block mb-2">Codex Model</label>
-              <input
-                type="text"
-                value={settings.codexModel}
-                onChange={(e) => updateSetting('codexModel', e.target.value)}
-                placeholder="gpt-5.4"
-                className="w-full bg-white/5 border border-white/10 rounded-xl px-4 py-2.5 text-sm
-                           text-white/90 placeholder-white/20 focus:border-violet-500/40
-                           focus:outline-none transition-colors"
-              />
-            </div>
-            <p className="text-white/25 text-xs leading-relaxed">
-              Uses the local Codex CLI session. Run <span className="font-mono text-white/45">codex login</span> once, then save this page.
-            </p>
-          </div>
+          <SubscriptionCard
+            key={settings.aiProvider}
+            provider={settings.aiProvider}
+            onSignedIn={() => {
+              window.specterAPI.setSetting('aiProvider', settings.aiProvider)
+                .catch(() => setError('Signed in, but the choice was not saved. Press Save.'))
+            }}
+          />
+          <p className="text-white/30 text-xs">
+            Choose the model on the{' '}
+            <button type="button" onClick={onOpenModels} className="text-violet-400/80 hover:text-violet-300">
+              Models page
+            </button>
+            . Transcribing speech is separate and still needs the key below.
+          </p>
         </section>
       )}
 
@@ -445,6 +430,31 @@ export default function Settings() {
             Groq offers a <strong className="text-white/50">free</strong> Whisper endpoint &mdash;
             get a key at <span className="text-violet-400/60">console.groq.com</span>
           </p>
+
+          {/* Audio source */}
+          <div>
+            <label className="text-sm text-white/50 block mb-2">Listen to</label>
+            <div className="flex gap-2">
+              {([
+                { value: 'system', label: 'Computer sound', desc: 'Online calls, works with headphones (Windows)' },
+                { value: 'mic', label: 'Microphone', desc: 'In-person conversations' },
+                { value: 'both', label: 'Both', desc: 'Also hears your answers, for better follow-ups. Wear headphones' }
+              ] as const).map((source) => (
+                <button
+                  key={source.value}
+                  onClick={() => updateSetting('listenTo', source.value)}
+                  className={`flex-1 px-3 py-2.5 rounded-xl text-sm transition-colors text-left ${
+                    settings.listenTo === source.value
+                      ? 'bg-violet-500/20 text-violet-300 border border-violet-500/30'
+                      : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20'
+                  }`}
+                >
+                  <div className="font-medium">{source.label}</div>
+                  <div className="text-[10px] text-white/20 mt-0.5">{source.desc}</div>
+                </button>
+              ))}
+            </div>
+          </div>
 
           {/* Provider selector */}
           <div>

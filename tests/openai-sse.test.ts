@@ -86,47 +86,52 @@ describe('Responses request building', () => {
 
   it('puts the system prompt in instructions and preserves turn roles', () => {
     const body = buildResponsesRequest(messages, 'gpt-5.5', 1500) as {
-      instructions: string
       input: Array<{ role: string; content: unknown }>
       store: boolean
     }
-    expect(body.instructions).toBe('Be concise.')
     expect(body.store).toBe(false)
-    expect(body.input.map((m) => m.role)).toEqual(['user', 'assistant', 'user'])
-    expect(body.input[0].content).toBe('First question')
+    expect(body).not.toHaveProperty('instructions')
+    expect(body.input.map((m) => m.role)).toEqual(['developer', 'user', 'assistant', 'user'])
+    expect(body.input[0].content).toEqual([{ type: 'input_text', text: 'Be concise.' }])
+    expect(body.input[2].content).toBe('First answer')
   })
 
-  it('attaches the screenshot to the latest user turn as input_image', () => {
-    const body = buildResponsesRequest(messages, 'gpt-5.5', 1500, 'aGVsbG8=') as {
-      input: Array<{ role: string; content: unknown }>
+  it('sends a screenshot with the message it belongs to', () => {
+    const body = buildResponsesRequest([{ role: 'user', content: 'Look', image: 'aGVsbG8=' }], 'gpt-5.5', 1500) as {
+      input: Array<{ content: unknown }>
     }
-    const lastUser = body.input[body.input.length - 1]
-    expect(lastUser.role).toBe('user')
-    const parts = lastUser.content as Array<{ type: string; text?: string; image_url?: string }>
-    expect(parts[0]).toMatchObject({ type: 'input_text', text: 'Second question' })
-    expect(parts[1].type).toBe('input_image')
-    expect(parts[1].image_url).toContain('data:image/jpeg;base64,aGVsbG8=')
-    // Earlier turns stay plain strings.
-    expect(body.input[0].content).toBe('First question')
-    expect(body.input[1].content).toBe('First answer')
+    expect(body.input[0].content).toEqual([
+      { type: 'input_image', image_url: 'data:image/jpeg;base64,aGVsbG8=' },
+      { type: 'input_text', text: 'Look' }
+    ])
   })
 
-  it('still produces a valid body without a system prompt', () => {
-    const body = buildResponsesRequest(
-      [{ role: 'user' as const, content: 'Hi' }],
-      'gpt-5.5',
-      1500
-    ) as { instructions?: string; input: unknown[] }
-    expect(body.instructions).toBeUndefined()
-    expect(body.input).toHaveLength(1)
+  it('marks what is worth caching, only for models that take marks', () => {
+    const documents = [{ role: 'user' as const, content: 'CV', reusable: true }, { role: 'user' as const, content: 'Question' }]
+    const marked = buildResponsesRequest(documents, 'gpt-6.2-sol', 1500)
+    expect(marked).toMatchObject({
+      prompt_cache_options: { mode: 'explicit' },
+      input: [{ content: [{ text: 'CV', prompt_cache_breakpoint: { mode: 'explicit' } }] }, { content: [{ text: 'Question' }] }]
+    })
+    expect(JSON.stringify(marked).match(/prompt_cache_breakpoint/g)).toHaveLength(1)
+    expect(JSON.stringify(buildResponsesRequest(documents, 'gpt-5.4-mini', 1500))).not.toMatch(/breakpoint|prompt_cache_options/)
   })
 
-  it('uses a fresh turn when no user message exists but an image is given', () => {
-    const body = buildResponsesRequest([], 'gpt-5.5', 1500, 'aGVsbG8=') as {
-      input: Array<{ role: string; content: unknown }>
-    }
-    expect(body.input).toHaveLength(1)
-    expect(body.input[0].role).toBe('user')
+  it('reports cached tokens so the real price can be shown', () => {
+    const { callbacks } = collector()
+    const onUsage = vi.fn()
+    handleEvent('response.completed', {
+      response: { usage: { input_tokens: 5000, output_tokens: 100, input_tokens_details: { cached_tokens: 4500, cache_write_tokens: 200 } } }
+    }, { ...callbacks, onUsage })
+    expect(onUsage).toHaveBeenCalledWith({ promptTokens: 5000, completionTokens: 100, cachedTokens: 4500, cacheWriteTokens: 200 })
+  })
+
+  it('keeps reasoning short and leaves room for the answer on GPT-6 Sol only', () => {
+    expect(buildResponsesRequest(messages, 'gpt-6.2-sol', 1500))
+      .toMatchObject({ reasoning: { effort: 'low' }, max_output_tokens: 7500 })
+    const older = buildResponsesRequest(messages, 'gpt-5.4', 1500)
+    expect(older.max_output_tokens).toBe(1500)
+    expect(older).not.toHaveProperty('reasoning')
   })
 
   it('settles exactly once across the exported handlers', () => {

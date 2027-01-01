@@ -6,8 +6,12 @@ import MeetingRecorder from './MeetingRecorder'
 import UpdateToast from './UpdateToast'
 import { Send, Mic, MicOff, Monitor, Settings, GripVertical, Minimize2, Maximize2, X, ScanSearch, Paperclip, Trash2, Clock, ChevronLeft, MessageSquare, Power, Zap } from 'lucide-react'
 import type { StreamDoneData } from '../../preload/index'
-import type { Message, Conversation } from '../../shared/types'
-import { extractLastQuestion } from '../../services/context-builder'
+import type { Message, Conversation, UserSettings } from '../../shared/types'
+import { detectSpokenQuestion, extractLastQuestion } from '../../services/context-builder'
+import { recentHistory } from '../../services/prompt-messages'
+import { addToTranscript, type Speaker } from '../../services/transcript'
+import { openConversation } from './audio-source'
+import { SpeechListener } from './speech-listener'
 
 declare global {
   interface Window {
@@ -29,7 +33,31 @@ function getPreferredMimeType(): string {
   return '' // fallback — let MediaRecorder pick
 }
 
-const TRANSCRIPTION_INTERVAL_MS = 10_000 // send audio for transcription every 10 seconds
+const LEVEL_INTERVAL_MS = 100 // how often loudness is checked to find the end of speech
+const FLUSH_TIMEOUT_MS = 8_000 // longest wait for the current audio when the user asks mid-chunk
+const MY_PAUSE_MS = 1_500 // the user's own speech is only context, so it is sent in fewer, longer pieces
+const MIN_REPLY_WORDS = 3 // shorter remarks ("Okay, great.") need no suggested reply
+
+const ANALYZE_SCREEN_LABEL = '🖥️ Analyze my screen'
+const ANALYZE_SCREEN_PROMPT = [
+  'Look at my screen, find the main question or task on it, and answer it.',
+  'Read every option, label, number and line of the task before answering.',
+  'Give the answer itself in the format for that kind of question. Do not describe the screen.',
+  'If there are several questions, answer the one that is open or in focus.',
+  'If there is no question or task, say in one or two sentences what matters most on the screen.'
+].join(' ')
+
+/** One-click requests about the conversation being heard. */
+const CONVERSATION_ACTIONS = [
+  {
+    label: 'Questions to ask',
+    prompt: 'Suggest three good questions I can ask the other side now, based on what was just discussed. Write them exactly as I would say them. Do not ask anything that was already answered.'
+  },
+  {
+    label: 'Recap',
+    prompt: 'Recap the conversation so far in at most five short bullets: main points, decisions, and anything I still have to answer or do.'
+  }
+]
 
 /** Unique ID per AI request — lets the UI ignore stale stream events. */
 function newRequestId(): string {
@@ -67,6 +95,7 @@ export default function App() {
   const [interviewMode, setInterviewMode] = useState(false)
   const [interviewLabel, setInterviewLabel] = useState('')
   const [lastHeardQuestion, setLastHeardQuestion] = useState('')
+  const [isCatchingUp, setIsCatchingUp] = useState(false) // transcribing speech for a manual ask
 
   const messagesEndRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
@@ -85,8 +114,17 @@ export default function App() {
   const selectedModelRef = useRef(selectedModel)
   const autoAnswerRef = useRef(autoAnswer)
   const interviewModeRef = useRef(interviewMode)
+  const answerOnPauseRef = useRef(false)
   const lastAnsweredRef = useRef('')
-  const lastAutoAnswerAtRef = useRef(0)
+  // Unfinished speech held until the next audio chunk completes the sentence.
+  const speechCarryRef = useRef('')
+  // Question heard while another answer was streaming — answered right after it.
+  const pendingQuestionRef = useRef<{ question: string; heard: string; display?: string } | null>(null)
+  // True while a manual "answer what was just said" is waiting for transcription.
+  const manualAskRef = useRef(false)
+  const transcriptRef = useRef('')
+  // Recent speech that can contain a question — never the user's own voice when it is known.
+  const questionSpeechRef = useRef('')
   // ID of the in-flight AI request — stale stream events are ignored.
   const activeRequestIdRef = useRef('')
   // Rolling transcript cap, loaded from settings when recording starts.
@@ -103,24 +141,35 @@ export default function App() {
   autoAnswerRef.current = autoAnswer
   interviewModeRef.current = interviewMode
 
-  // Pending cost data for the current stream
-  const pendingCostRef = useRef<StreamDoneData | null>(null)
 
-  // MediaRecorder refs — managed imperatively to avoid re-render issues
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null)
-  const audioStreamRef = useRef<MediaStream | null>(null)
-  const transcriptionTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  // Audio listeners — managed imperatively to avoid re-render issues
+  const questionListenerRef = useRef<SpeechListener | null>(null)
+  const myListenerRef = useRef<SpeechListener | null>(null)
+  const listenTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const mimeTypeRef = useRef<string>('')
 
   // Auto-capture: latest screen text from main process timer
   const autoCaptureTextRef = useRef<string>('')
 
-  // Ref for stopRecording to avoid stale closure in setInterval
-  const stopRecordingRef = useRef<() => void>(() => {})
-
   // Auto-scroll to bottom when new messages arrive
   const scrollToBottom = useCallback(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  }, [])
+
+  // Interview profile — drives voice auto-answer and the grounding indicator
+  const loadInterview = useCallback(async () => {
+    const read = <T,>(key: string) => window.specterAPI?.getSetting<T>(key).catch(() => undefined)
+    const [auto, answerOn, mode, role, company] = await Promise.all([
+      read<boolean>('autoAnswer'),
+      read<UserSettings['autoAnswerOn']>('autoAnswerOn'),
+      read<boolean>('interviewMode'),
+      read<string>('interviewRole'),
+      read<string>('interviewCompany')
+    ])
+    setAutoAnswer(!!auto)
+    answerOnPauseRef.current = answerOn === 'pause'
+    setInterviewMode(!!mode)
+    setInterviewLabel([role, company].filter(Boolean).join(' at '))
   }, [])
 
   // Load theme and selected model from settings
@@ -136,23 +185,11 @@ export default function App() {
     window.specterAPI?.getSetting<number>('autoHideDelay').then((d) => {
       if (typeof d === 'number' && d >= 0) setAutoHideDelay(d)
     })
-    // Interview profile — drives voice auto-answer grounding indicator
-    const loadInterview = () => {
-      window.specterAPI?.getSetting<boolean>('autoAnswer').then((v) => setAutoAnswer(!!v)).catch(() => {})
-      window.specterAPI?.getSetting<boolean>('interviewMode').then((v) => setInterviewMode(!!v)).catch(() => {})
-      Promise.all([
-        window.specterAPI?.getSetting<string>('interviewRole').catch(() => ''),
-        window.specterAPI?.getSetting<string>('interviewCompany').catch(() => '')
-      ]).then(([role, company]) => {
-        const label = [role, company].filter(Boolean).join(' at ')
-        setInterviewLabel(label || '')
-      }).catch(() => {})
-    }
-    loadInterview()
+    void loadInterview()
     // Refresh when overlay regains focus (profile may have changed in dashboard)
     window.addEventListener('focus', loadInterview)
     return () => window.removeEventListener('focus', loadInterview)
-  }, [])
+  }, [loadInterview])
 
   // Keep data-theme in sync when theme changes
   useEffect(() => {
@@ -227,7 +264,8 @@ export default function App() {
         content: m.content,
         timestamp: m.timestamp,
         tokenCount: m.tokenCount,
-        cost: m.cost
+        cost: m.cost,
+        model: m.model
       })),
       model: selectedModelRef.current || 'unknown', // use latest model from stream or settings
       createdAt: messages[0]?.timestamp || Date.now(),
@@ -235,14 +273,56 @@ export default function App() {
     })
   }, [messages])
 
+  const autoSubmitRef = useRef<((question: string, heard: string, display?: string) => void) | null>(null)
+
+  /**
+   * Voice auto-answer: find a complete question in newly heard speech and answer it.
+   * Pass an empty string when nothing more was said, so held speech is finalised.
+   */
+  const handleHeardSpeech = useCallback((text: string) => {
+    if (!autoAnswerRef.current || manualAskRef.current) {
+      speechCarryRef.current = ''
+      return
+    }
+    const heard = `${speechCarryRef.current} ${text}`.trim()
+    const { question, carry } = detectSpokenQuestion(speechCarryRef.current, text)
+    speechCarryRef.current = carry
+    if (!question) {
+      if (!answerOnPauseRef.current) return
+      if (text) {
+        // A comment is only replied to once the speaker has really stopped.
+        speechCarryRef.current = heard.slice(-2000)
+      } else if (heard.split(/\s+/).length >= MIN_REPLY_WORDS) {
+        const reply = {
+          question: 'Give me a short reply to what was just said in [HEARD SEGMENT], although it is not a question. If it needs no reply, respond only with: "No reply needed."',
+          heard,
+          display: `🎙️ Heard: "${heard}"`
+        }
+        if (!isStreamingRef.current) autoSubmitRef.current?.(reply.question, reply.heard, reply.display)
+        else pendingQuestionRef.current ??= reply // a waiting question matters more
+      }
+      return
+    }
+
+    const normalize = (q: string) => q.toLowerCase().replace(/\s+/g, ' ').trim()
+    const current = normalize(question)
+    const previous = normalize(lastAnsweredRef.current)
+    if (previous && (current.includes(previous) || previous.includes(current))) return
+
+    lastAnsweredRef.current = question
+    setLastHeardQuestion(question)
+    if (isStreamingRef.current) {
+      pendingQuestionRef.current = { question, heard }
+    } else {
+      autoSubmitRef.current?.(question, heard)
+    }
+  }, [])
+
   /**
    * Send a complete audio Blob to the main process for Whisper transcription.
    * Each blob must be a self-contained valid media file (has proper headers).
-   * When voice auto-answer is on, question-like chunks trigger an automatic
-   * grounded answer (JD + CV) via autoSubmitRef.
    */
-  const autoSubmitRef = useRef<((question: string, heard: string) => void) | null>(null)
-  const sendBlobForTranscription = useCallback(async (blob: Blob) => {
+  const sendBlobForTranscription = useCallback(async (blob: Blob, speaker?: Speaker) => {
     // Skip very small blobs (< 1KB — likely silence/empty)
     if (blob.size < 1024) return
 
@@ -250,40 +330,28 @@ export default function App() {
       const arrayBuffer = await blob.arrayBuffer()
       const text = await window.specterAPI?.sendAudioForTranscription(
         arrayBuffer,
-        mimeTypeRef.current || 'audio/webm'
+        mimeTypeRef.current || 'audio/webm',
+        speaker
       )
       if (text) {
-        setTranscript(prev => {
-          const updated = (prev + ' ' + text).trim()
-          // Keep rolling buffer within the configured limit (tail = most recent)
-          const limit = transcriptLimitRef.current > 0 ? transcriptLimitRef.current : 5000
-          return updated.length > limit ? updated.slice(-limit) : updated
-        })
+        const limit = transcriptLimitRef.current > 0 ? transcriptLimitRef.current : 5000
+        transcriptRef.current = addToTranscript(transcriptRef.current, text, speaker, limit)
+        setTranscript(transcriptRef.current)
+        if (speaker !== 'me') {
+          questionSpeechRef.current = addToTranscript(questionSpeechRef.current, text, undefined, 600)
+        }
         // Clear any previous audio error on success
         setAudioError(null)
+      }
 
-        // Voice auto-answer: detect a question in this chunk and answer it.
-        // Guards: auto-answer on, not already streaming, cooldown + dedupe.
-        try {
-          if (autoAnswerRef.current && !isStreamingRef.current) {
-            const question = extractLastQuestion(text)
-            if (question) {
-              const normalized = question.toLowerCase().replace(/\s+/g, ' ').trim()
-              const lastNormalized = lastAnsweredRef.current.toLowerCase().replace(/\s+/g, ' ').trim()
-              const now = Date.now()
-              const isDuplicate = normalized === lastNormalized ||
-                (lastNormalized && (normalized.includes(lastNormalized) || lastNormalized.includes(normalized)))
-              if (!isDuplicate && now - lastAutoAnswerAtRef.current > 8000) {
-                lastAnsweredRef.current = question
-                lastAutoAnswerAtRef.current = now
-                setLastHeardQuestion(question)
-                autoSubmitRef.current?.(question, text.trim())
-              }
-            }
-          }
-        } catch {
-          // Auto-answer detection must never break transcription display
-        }
+      if (speaker === 'me') return // the user's own words never trigger an answer
+
+      try {
+        handleHeardSpeech(text || '')
+        // Recording stopped: no later chunk will finish a held sentence.
+        if (!isRecordingRef.current && speechCarryRef.current) handleHeardSpeech('')
+      } catch {
+        // Auto-answer detection must never break transcription display
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Transcription failed'
@@ -291,71 +359,58 @@ export default function App() {
       // Show ALL transcription errors to the user
       setAudioError(msg)
     }
+  }, [handleHeardSpeech])
+
+  /** The speaker has stopped: answer a held sentence even if it sounded unfinished. */
+  const finishHeldSpeech = useCallback(async () => {
+    const listener = questionListenerRef.current
+    await listener?.settled()
+    // Speaking again means the sentence is being continued after all.
+    if (speechCarryRef.current && !listener?.heardSpeech) handleHeardSpeech('')
+  }, [handleHeardSpeech])
+
+  /** Forget everything heard so far. */
+  const resetHeardSpeech = useCallback(() => {
+    transcriptRef.current = ''
+    questionSpeechRef.current = ''
+    speechCarryRef.current = ''
+    lastAnsweredRef.current = ''
+    pendingQuestionRef.current = null
+    setTranscript('')
+    setLastHeardQuestion('')
   }, [])
 
-  /**
-   * Create a fresh MediaRecorder on the given stream.
-   * When the recorder is stopped, its ondataavailable fires with a complete valid media file
-   * which is then sent for transcription.
-   * Includes error recovery: if the recorder errors out, attempt to restart.
-   */
-  const createRecorder = useCallback((stream: MediaStream): MediaRecorder => {
-    const mimeType = mimeTypeRef.current
-    const recorder = new MediaRecorder(stream, {
-      ...(mimeType ? { mimeType } : {})
-    })
+  /** Stop listening. Speech that is not transcribed yet is still handed over. */
+  const stopRecording = useCallback(() => {
+    if (listenTimerRef.current) clearInterval(listenTimerRef.current)
+    listenTimerRef.current = null
 
-    recorder.ondataavailable = (event) => {
-      if (event.data.size > 0) {
-        sendBlobForTranscription(event.data)
-      }
-    }
+    const listener = questionListenerRef.current
+    // Nothing new to transcribe, but an earlier sentence may still be held.
+    if (listener && !listener.heardSpeech) void finishHeldSpeech()
+    listener?.stop()
+    myListenerRef.current?.stop()
+    questionListenerRef.current = null
+    myListenerRef.current = null
 
-    recorder.onerror = (event) => {
-      console.error('[Specter] MediaRecorder error:', event)
-      // Attempt to recover by creating a new recorder if stream is still active
-      if (audioStreamRef.current && audioStreamRef.current.active) {
-        try {
-          const newRecorder = createRecorder(audioStreamRef.current)
-          newRecorder.start()
-          mediaRecorderRef.current = newRecorder
-          console.log('[Specter] MediaRecorder recovered after error')
-        } catch {
-          console.error('[Specter] MediaRecorder recovery failed, stopping')
-          setAudioError('Microphone recording error. Try stopping and restarting.')
-          // Manually clean up instead of calling stopRecording (avoids circular ref)
-          if (audioStreamRef.current) {
-            audioStreamRef.current.getTracks().forEach(track => track.stop())
-            audioStreamRef.current = null
-          }
-          if (transcriptionTimerRef.current) {
-            clearInterval(transcriptionTimerRef.current)
-            transcriptionTimerRef.current = null
-          }
-          mediaRecorderRef.current = null
-          setIsRecording(false)
-        }
-      }
-    }
+    setIsRecording(false)
+  }, [finishHeldSpeech])
 
-    return recorder
-  }, [sendBlobForTranscription])
-
-  /**
-   * Start recording audio via Web Audio API (MediaRecorder).
-   */
+  /** Start listening to the source chosen in Settings. */
   const startRecording = useCallback(async () => {
     setAudioError(null)
 
     // A new recording session starts with a clean transcript — previous
     // sessions must never leak into new answers.
-    setTranscript('')
+    resetHeardSpeech()
     window.specterAPI?.clearTranscript()
     window.specterAPI?.getSetting<number>('maxTranscriptLength').then((limit) => {
       if (typeof limit === 'number' && limit >= 100 && limit <= 100000) {
         transcriptLimitRef.current = Math.floor(limit)
       }
     }).catch(() => {})
+    // Started by hotkey, the overlay never gets the focus that refreshes these.
+    await loadInterview()
 
     // Check whisper config before starting — give immediate feedback
     try {
@@ -369,105 +424,129 @@ export default function App() {
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          sampleRate: 16000
-        }
-      })
+      const listenTo = await window.specterAPI?.getSetting<UserSettings['listenTo']>('listenTo') || 'system'
+      const { questions, me, notice } = await openConversation(listenTo)
+      if (notice) setAudioError(notice)
 
-      audioStreamRef.current = stream
       mimeTypeRef.current = getPreferredMimeType()
-
-      // Start the first recorder
-      const recorder = createRecorder(stream)
-      recorder.start()
-      mediaRecorderRef.current = recorder
-
+      questionListenerRef.current = new SpeechListener(
+        questions,
+        mimeTypeRef.current,
+        (audio) => sendBlobForTranscription(audio, me ? 'interviewer' : undefined)
+      )
+      if (me) {
+        myListenerRef.current = new SpeechListener(
+          me,
+          mimeTypeRef.current,
+          (audio) => sendBlobForTranscription(audio, 'me'),
+          MY_PAUSE_MS
+        )
+      }
       setIsRecording(true)
 
-      // Every 10 seconds: stop current recorder, start a new one
-      // Also detect if stream died and stop recording gracefully
-      transcriptionTimerRef.current = setInterval(() => {
-        // Check if the audio stream is still active
-        if (!audioStreamRef.current || !audioStreamRef.current.active) {
-          console.warn('[Specter] Audio stream lost, stopping recording')
-          setAudioError('Microphone disconnected. Recording stopped.')
-          stopRecordingRef.current()
+      // Transcribe as soon as the speaker pauses, rather than at fixed intervals.
+      listenTimerRef.current = setInterval(() => {
+        const listener = questionListenerRef.current
+        if (!listener?.active) {
+          setAudioError('Audio source disconnected. Recording stopped.')
+          stopRecording()
           return
         }
-
-        const currentRecorder = mediaRecorderRef.current
-        if (currentRecorder && currentRecorder.state === 'recording') {
-          try {
-            currentRecorder.stop()
-            const newRecorder = createRecorder(audioStreamRef.current)
-            newRecorder.start()
-            mediaRecorderRef.current = newRecorder
-          } catch (err) {
-            console.error('[Specter] Failed to cycle MediaRecorder:', err)
-            setAudioError('Recording error. Restarting...')
-            stopRecordingRef.current()
-          }
+        try {
+          const now = performance.now()
+          if (listener.tick(now) === 'quiet') void finishHeldSpeech()
+          if (myListenerRef.current?.active) myListenerRef.current.tick(now)
+        } catch (err) {
+          console.error('[Specter] Failed to continue recording:', err)
+          setAudioError('Recording error. Start recording again.')
+          stopRecording()
         }
-      }, TRANSCRIPTION_INTERVAL_MS)
-
+      }, LEVEL_INTERVAL_MS)
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to access microphone'
-      console.error('[Specter] Mic access error:', msg)
+      console.error('[Specter] Audio access error:', msg)
+      stopRecording()
       setAudioError(
         msg.includes('NotAllowed') || msg.includes('Permission')
           ? 'Microphone access denied. Allow microphone access in your system settings.'
           : `Microphone error: ${msg}`
       )
     }
-  }, [createRecorder])
+  }, [loadInterview, resetHeardSpeech, sendBlobForTranscription, finishHeldSpeech, stopRecording])
 
   /**
-   * Stop recording.
+   * Transcribe what has been said so far without waiting for a pause.
+   * Otherwise a question asked a moment ago is missing from the transcript.
    */
-  const stopRecording = useCallback(() => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop()
-    }
-    mediaRecorderRef.current = null
-
-    if (audioStreamRef.current) {
-      audioStreamRef.current.getTracks().forEach(track => track.stop())
-      audioStreamRef.current = null
-    }
-
-    if (transcriptionTimerRef.current) {
-      clearInterval(transcriptionTimerRef.current)
-      transcriptionTimerRef.current = null
-    }
-
-    setIsRecording(false)
+  const flushRecording = useCallback(async () => {
+    const listener = questionListenerRef.current
+    const mine = myListenerRef.current
+    // The other side is sent even if it seemed silent: the user says something was asked.
+    await Promise.all([listener?.flush(true), mine?.flush(false)])
+    await Promise.race([
+      Promise.all([listener?.settled(), mine?.settled()]),
+      new Promise((resolve) => setTimeout(resolve, FLUSH_TIMEOUT_MS))
+    ])
   }, [])
 
-  // Keep ref in sync so interval callbacks always have the latest stopRecording
-  stopRecordingRef.current = stopRecording
-
-  // Cleanup on unmount
+  // Release the audio devices on unmount
   useEffect(() => {
     return () => {
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-        mediaRecorderRef.current.stop()
-      }
-      if (audioStreamRef.current) {
-        audioStreamRef.current.getTracks().forEach(track => track.stop())
-      }
-      if (transcriptionTimerRef.current) clearInterval(transcriptionTimerRef.current)
+      if (listenTimerRef.current) clearInterval(listenTimerRef.current)
+      questionListenerRef.current?.stop()
+      myListenerRef.current?.stop()
     }
   }, [])
 
   /**
-   * Build message history for the AI — sends recent conversation for context.
+   * Show a question in the chat and get everything ready for its answer.
+   * The message carries the request's id, so main can tell which screenshot belongs to it.
    */
-  const getMessageHistory = useCallback(() => {
-    return messagesRef.current.map(m => ({ role: m.role, content: m.content }))
+  const beginRequest = useCallback((content: string) => {
+    const requestId = newRequestId()
+    const history = recentHistory(messagesRef.current)
+    activeRequestIdRef.current = requestId // stream events of older requests are ignored
+    setMessages((prev) => [...prev, { id: requestId, role: 'user', content, timestamp: Date.now() }])
+    setError(null)
+    setIsStreaming(true)
+    setStreamingContent('')
+    return { requestId, history }
   }, [])
+
+  /**
+   * Manual ask with nothing typed while recording: answer what was just said.
+   */
+  const answerSpokenQuestion = useCallback(async () => {
+    if (manualAskRef.current) return
+    manualAskRef.current = true
+    setIsCatchingUp(true)
+    setError(null)
+    try {
+      await flushRecording()
+      const recent = questionSpeechRef.current
+      if (!recent.trim()) {
+        setError('Nothing heard yet. Check what Specter listens to in Settings.')
+        return
+      }
+      const question = extractLastQuestion(recent)
+      if (question) {
+        lastAnsweredRef.current = question
+        setLastHeardQuestion(question)
+        autoSubmitRef.current?.(question, recent)
+      } else {
+        autoSubmitRef.current?.(
+          'Answer the most recent question or request in [HEARD SEGMENT].',
+          recent,
+          '🎙️ Answer what was just said'
+        )
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Could not process the latest audio.')
+    } finally {
+      manualAskRef.current = false
+      setIsCatchingUp(false)
+    }
+  }, [flushRecording])
 
   /**
    * Submit handler — uses refs for hotkey compatibility.
@@ -479,29 +558,20 @@ export default function App() {
     if (!q && !useScreen && !isRecordingRef.current) return
     if (isStreamingRef.current) return
 
-    const userMessage: Message = {
-      id: `user-${Date.now()}`,
-      role: 'user',
-      content: q || (useScreen ? 'Analyze what is on my screen and help me with it.' : '(Analyze my screen)'),
-      timestamp: Date.now()
+    // Nothing typed while listening means "answer what was just asked" — unless
+    // the user explicitly asked about the screen (hotkey or attached screenshot).
+    if (!q && isRecordingRef.current && !withScreen && !attachedScreenshotRef.current) {
+      void answerSpokenQuestion()
+      return
     }
 
-    const history = getMessageHistory()
-
-    setMessages((prev) => [...prev, userMessage])
+    const { requestId, history } = beginRequest(q || ANALYZE_SCREEN_LABEL)
     setQuery('')
-    setError(null)
-    setIsStreaming(true)
-    setStreamingContent('')
-    pendingCostRef.current = null
 
-    // Correlate stream events with this request; send the exact screenshot
-    // the user attached (main must not silently recapture a different frame).
-    const requestId = newRequestId()
-    activeRequestIdRef.current = requestId
+    // Send the exact screenshot the user attached (main must not silently recapture a different frame).
     const screenshot = attachedScreenshotRef.current ?? undefined
     window.specterAPI?.queryAI(
-      userMessage.content,
+      q || ANALYZE_SCREEN_PROMPT,
       useScreen,
       isRecordingRef.current,
       history,
@@ -511,7 +581,7 @@ export default function App() {
     // Clear attached screenshot after sending
     attachedScreenshotRef.current = null
     setAttachedScreenshot(null)
-  }, [getMessageHistory])
+  }, [beginRequest, answerSpokenQuestion])
 
   /**
    * One-click "Analyze Screen" — captures screen + sends to AI automatically.
@@ -523,27 +593,11 @@ export default function App() {
 
     setIsCapturing(true)
 
-    const userMessage: Message = {
-      id: `user-${Date.now()}`,
-      role: 'user',
-      content: queryRef.current.trim() || 'Analyze what is on my screen and help me with it.',
-      timestamp: Date.now()
-    }
-
-    const history = getMessageHistory()
-
-    setMessages((prev) => [...prev, userMessage])
+    const q = queryRef.current.trim()
+    const { requestId, history } = beginRequest(q || ANALYZE_SCREEN_LABEL)
     setQuery('')
-    setError(null)
-    setIsStreaming(true)
-    setStreamingContent('')
-    pendingCostRef.current = null
-
-    // Always include screen for analyze
-    const requestId = newRequestId()
-    activeRequestIdRef.current = requestId
     window.specterAPI?.queryAI(
-      userMessage.content,
+      q || ANALYZE_SCREEN_PROMPT,
       true, // always include screen
       isRecordingRef.current,
       history,
@@ -553,7 +607,7 @@ export default function App() {
     setIsCapturing(false)
     attachedScreenshotRef.current = null
     setAttachedScreenshot(null)
-  }, [isCapturing, getMessageHistory])
+  }, [isCapturing, beginRequest])
 
   /**
    * Submit meeting transcript to AI — called by MeetingRecorder after transcription.
@@ -563,103 +617,64 @@ export default function App() {
     if (isStreamingRef.current) return
     if (!meetingTranscript.trim()) return
 
-    const userMessage: Message = {
-      id: `user-${Date.now()}`,
-      role: 'user',
-      content: `[Meeting Audio Transcript]\n${meetingTranscript}`,
-      timestamp: Date.now()
-    }
+    const { requestId, history } = beginRequest(`[Meeting Audio Transcript]\n${meetingTranscript}`)
 
-    const history = getMessageHistory()
-
-    setMessages((prev) => [...prev, userMessage])
-    setQuery('')
-    setError(null)
-    setIsStreaming(true)
-    setStreamingContent('')
-    pendingCostRef.current = null
-
-    const requestId = newRequestId()
-    activeRequestIdRef.current = requestId
-
-    // Always include screen context for meeting recordings.
-    // Frame the transcript so the AI answers questions from BOTH screen and audio.
-    // Critical: do NOT ask the AI to "suggest responses" — that causes verbose etiquette advice.
-    const framedQuery = [      `MEETING AUDIO TRANSCRIPT: "${meetingTranscript}"`,
-      '',
-      'INSTRUCTIONS:',
-      '- Look at BOTH the screen content AND the transcript above.',
-      '- If there is a question on screen (e.g. interview question, MCQ, coding problem), answer it.',
-      '- If there is a question in the audio transcript, answer it.',
-      '- If the transcript is garbled or nonsensical, ignore it and focus on the screen.',
-      '- If there is NO question in either the screen or transcript, respond ONLY with: "No question detected."',
-      '- Do NOT provide social etiquette advice, meta-commentary, or transcription analysis.',
-      '- Follow system prompt rules strictly (concise answers, MCQ format, coding format, etc.).'
-    ].join('\n')
-
+    // Send the question itself; the transcript travels separately as context.
+    const question = extractLastQuestion(meetingTranscript)
     window.specterAPI?.queryAI(
-      framedQuery,
+      question || 'Answer the question in [HEARD SEGMENT]. If it contains none, answer the question on screen. If there is no question in either, respond only with: "No question detected."',
       true, // include screen — so AI sees what the interviewer is showing
-      false, // audio transcript is already in the query
+      false, // audio transcript is already sent as the heard segment
       history,
-      { requestId }
+      { requestId, questionSource: 'voice', heardSegment: meetingTranscript }
     )
-  }, [getMessageHistory])
+  }, [beginRequest])
 
   /**
    * Voice auto-answer — called automatically when a question is heard while recording.
    * Grounded in JD + CV via main-process interview profile (see ipc-handlers).
-   * Always includes screen so on-screen questions and voice questions are both covered.
+   * The screen is sent only when the Screen toggle is on: unrelated windows pull
+   * the answer away from the spoken question, and capture + OCR delays it.
    */
-  const submitLiveQuestion = useCallback((question: string, heard: string) => {
+  const submitLiveQuestion = useCallback((question: string, heard: string, display?: string) => {
     if (isStreamingRef.current) return
     if (!question.trim()) return
 
-    const userMessage: Message = {
-      id: `user-${Date.now()}`,
-      role: 'user',
-      content: `🎙️ Heard: "${question}"`,
-      timestamp: Date.now()
-    }
+    const { requestId, history } = beginRequest(display || `🎙️ Heard: "${question}"`)
 
-    const history = getMessageHistory()
-
-    setMessages((prev) => [...prev, userMessage])
-    setQuery('')
-    setError(null)
-    setIsStreaming(true)
-    setStreamingContent('')
-    pendingCostRef.current = null
-
-    const requestId = newRequestId()
-    activeRequestIdRef.current = requestId
-
-    const framedQuery = [
-      `LIVE INTERVIEW QUESTION (heard via microphone): "${question}"`,
-      heard && heard !== question ? `FULL HEARD SEGMENT: "${heard.slice(0, 800)}"` : '',
-      '',
-      'INSTRUCTIONS:',
-      '- This question was SPOKEN — answer it directly as the candidate in first person.',
-      '- Ground the answer in [MY RESUME] and mirror [JOB DESCRIPTION] language (injected via system context).',
-      '- Use only real experience from the resume. Never invent jobs, dates, or skills.',
-      '- Look at screen content too if present — if the screen shows the same or another question, prefer the spoken one above.',
-      '- If the heard text is garbled with no clear question, respond ONLY with: "No question detected."',
-      '- Keep it speakable: concise, no meta-commentary, follow system prompt format rules.'
-    ].filter(Boolean).join('\n')
-
+    // Rules for answering live in the prompt builder; only the question goes here.
     window.specterAPI?.queryAI(
-      framedQuery,
-      true, // include screen — on-screen code/MCQ may accompany the spoken question
+      question,
+      includeScreenRef.current,
       true, // include rolling transcript for extra conversational context
       history,
-      { requestId }
+      { requestId, questionSource: 'voice', heardSegment: heard }
     )
-  }, [getMessageHistory])
+  }, [beginRequest])
+
+  /** One-click request about the conversation so far. */
+  const askAboutConversation = useCallback((label: string, prompt: string) => {
+    if (isStreamingRef.current) return
+    if (!transcriptRef.current.trim()) {
+      setError('Nothing heard yet. Check what Specter listens to in Settings.')
+      return
+    }
+    const { requestId, history } = beginRequest(label)
+    window.specterAPI?.queryAI(prompt, false, true, history, { requestId })
+  }, [beginRequest])
 
   // Keep auto-submit ref in sync so the transcription callback always calls the latest version
   useEffect(() => {
     autoSubmitRef.current = submitLiveQuestion
   }, [submitLiveQuestion])
+
+  // Answer a question that was heard while the previous answer was streaming
+  useEffect(() => {
+    if (isStreaming || !pendingQuestionRef.current) return
+    const { question, heard, display } = pendingQuestionRef.current
+    pendingQuestionRef.current = null
+    submitLiveQuestion(question, heard, display)
+  }, [isStreaming, submitLiveQuestion])
 
   /**
    * Attach a screenshot to the next message (preview it first).
@@ -691,9 +706,9 @@ export default function App() {
 
   const cancelStream = useCallback(() => {
     window.specterAPI?.cancelAI()
+    pendingQuestionRef.current = null
     setIsStreaming(false)
     setStreamingContent('')
-    pendingCostRef.current = null
   }, [])
 
   const clearChat = useCallback(() => {
@@ -701,11 +716,11 @@ export default function App() {
     setStreamingContent('')
     setError(null)
     setAudioError(null)
-    setTranscript('')
+    resetHeardSpeech()
     // Drop the rolling transcript too — a new chat must not inherit old speech.
     window.specterAPI?.clearTranscript()
     conversationIdRef.current = `conv-${Date.now()}`
-  }, [])
+  }, [resetHeardSpeech])
 
   /**
    * Open the history drawer and load conversations from storage.
@@ -739,7 +754,8 @@ export default function App() {
       content: m.content,
       timestamp: m.timestamp,
       tokenCount: m.tokenCount,
-      cost: m.cost
+      cost: m.cost,
+      model: m.model
     })))
     if (conv.model) setSelectedModel(conv.model)
     setStreamingContent('')
@@ -787,12 +803,10 @@ export default function App() {
     const unsubDone = api.onStreamDone((data: StreamDoneData) => {
       // Ignore completion of a previous/cancelled request.
       if (data.requestId !== activeRequestIdRef.current) return
-      pendingCostRef.current = data
       // Update selectedModel from the response if available
       if (data.model) setSelectedModel(data.model)
       setStreamingContent((prev) => {
         if (prev) {
-          const costData = pendingCostRef.current
           setMessages((msgs) => [
             ...msgs,
             {
@@ -800,15 +814,15 @@ export default function App() {
               role: 'assistant',
               content: prev,
               timestamp: Date.now(),
-              tokenCount: costData?.totalTokens,
-              cost: costData?.totalCost
+              tokenCount: data.totalTokens,
+              cost: data.totalCost,
+              model: data.model
             }
           ])
         }
         return ''
       })
       setIsStreaming(false)
-      pendingCostRef.current = null
     })
 
     const unsubError = api.onStreamError((data) => {
@@ -817,12 +831,8 @@ export default function App() {
       const errMsg = data.error
       // Parse and show user-friendly error messages
       let displayError = errMsg
-      if (errMsg.includes('Codex CLI was not found')) {
-        displayError = 'Codex CLI was not found. Install Codex, run codex login, then select Codex Plan in Settings.'
-      } else if (errMsg.includes('requires a newer version of Codex')) {
-        displayError = 'Your Codex CLI is too old for that model. Upgrade Codex or choose an older Codex model in Settings.'
-      } else if (errMsg.toLowerCase().includes('codex') && errMsg.toLowerCase().includes('login')) {
-        displayError = 'Codex is not signed in. Run codex login in a terminal, then try again.'
+      if (data.readable) {
+        displayError = errMsg
       } else if (errMsg.includes('No OpenAI API key configured')) {
         displayError = 'No OpenAI API key configured. Add your OpenAI API key in Settings.'
       } else if (errMsg.includes('Incorrect API key') || errMsg.includes('invalid_api_key')) {
@@ -1001,7 +1011,7 @@ export default function App() {
               Recording — auto-answer off
             </span>
           ) : autoAnswer ? (
-            <span className="text-[10px] text-white/30">Auto-answer on — start mic to listen</span>
+            <span className="text-[10px] text-white/30">Auto-answer on — start recording to listen</span>
           ) : null}
           {lastHeardQuestion && (
             <span className="text-[10px] text-white/20 truncate flex-1 text-right" title={lastHeardQuestion}>
@@ -1153,7 +1163,7 @@ export default function App() {
               {isCapturing ? 'Capturing...' : 'Analyze Screen'}
             </button>
 
-            {/* Record Meeting — microphone capture (not system/loopback audio) */}
+            {/* Record Meeting — same audio source as the live mic button */}
             <MeetingRecorder
               onTranscriptReady={submitMeetingTranscript}
               disabled={isStreaming}
@@ -1260,9 +1270,9 @@ export default function App() {
       {/* Input area */}
       {!showHistory && (
       <div className="px-3 pb-3 pt-1">
-        {/* Quick actions row — visible when there are messages */}
-        {messages.length > 0 && !isStreaming && (
-          <div className="flex items-center gap-1.5 mb-1.5">
+        {/* Quick actions row — visible when there are messages or a conversation to work with */}
+        {(messages.length > 0 || isRecording) && !isStreaming && (
+          <div className="flex flex-wrap items-center gap-1.5 mb-1.5">
             <button
               onClick={analyzeScreen}
               disabled={isStreaming || isCapturing}
@@ -1281,6 +1291,16 @@ export default function App() {
               compact
               onRecordingChange={setMeetingActive}
             />
+            {isRecording && CONVERSATION_ACTIONS.map(({ label, prompt }) => (
+              <button
+                key={label}
+                onClick={() => askAboutConversation(label, prompt)}
+                className="px-2.5 py-1 rounded-lg text-[11px] bg-violet-500/10 text-violet-400 border border-violet-500/20
+                           hover:bg-violet-500/20 hover:border-violet-500/30 transition-all duration-200 font-medium"
+              >
+                {label}
+              </button>
+            ))}
           </div>
         )}
 
@@ -1330,7 +1350,11 @@ export default function App() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder={includeScreen ? 'Ask about your screen...' : 'Ask Specter anything...'}
+            placeholder={
+              isCatchingUp ? 'Transcribing the question...'
+                : isRecording ? 'Type, or press Send to answer what was just said'
+                  : includeScreen ? 'Ask about your screen...' : 'Ask Specter anything...'
+            }
             rows={1}
             className="flex-1 bg-transparent text-white/90 text-sm placeholder-white/20
                        resize-none outline-none min-h-[28px] max-h-[120px] py-1
@@ -1356,7 +1380,7 @@ export default function App() {
           ) : (
             <button
               onClick={() => doSubmit()}
-              disabled={!query.trim() && !includeScreen && !attachedScreenshot}
+              disabled={isCatchingUp || (!query.trim() && !includeScreen && !attachedScreenshot && !isRecording)}
               className="p-2 rounded-xl bg-violet-500/20 text-violet-400 hover:bg-violet-500/30
                          disabled:opacity-30 disabled:cursor-not-allowed transition-colors shrink-0"
               title="Send (Enter)"

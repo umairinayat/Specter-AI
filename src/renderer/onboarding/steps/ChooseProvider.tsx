@@ -1,14 +1,14 @@
-import { Globe, KeyRound, Terminal, ArrowRight } from 'lucide-react'
-import type { ProviderId } from '../App'
+import { Globe, KeyRound, LogIn, ArrowRight } from 'lucide-react'
+import { SUBSCRIPTION_PROVIDERS, SUBSCRIPTIONS, type AiProvider } from '../../../shared/subscriptions'
 
 interface Props {
-  provider: ProviderId
-  onSelect: (p: ProviderId) => void
+  provider: AiProvider
+  onSelect: (p: AiProvider) => void
   onNext: () => void
 }
 
 const PROVIDERS: Array<{
-  id: ProviderId
+  id: AiProvider
   title: string
   desc: string
   badge?: string
@@ -27,12 +27,12 @@ const PROVIDERS: Array<{
     desc: 'Use OpenAI Platform API credits directly (pay per use).',
     icon: KeyRound
   },
-  {
-    id: 'codex',
-    title: 'Codex Plan',
-    desc: 'Use your local Codex CLI login (ChatGPT Plus/Pro plan). No API key needed.',
-    icon: Terminal
-  }
+  ...SUBSCRIPTION_PROVIDERS.map((id) => ({
+    id,
+    title: `${SUBSCRIPTIONS[id].label} subscription`,
+    desc: `${SUBSCRIPTIONS[id].desc}. Sign in, no API key needed.`,
+    icon: LogIn
+  }))
 ]
 
 export default function ChooseProvider({ provider, onSelect, onNext }: Props) {
@@ -41,7 +41,7 @@ export default function ChooseProvider({ provider, onSelect, onNext }: Props) {
       <h2 className="text-lg font-semibold mb-1">Choose your AI provider</h2>
       <p className="text-xs text-white/40 mb-6">You can change this anytime in Settings.</p>
 
-      <div className="space-y-3">
+      <div className="space-y-2">
         {PROVIDERS.map((p) => {
           const Icon = p.icon
           const active = provider === p.id
@@ -49,7 +49,7 @@ export default function ChooseProvider({ provider, onSelect, onNext }: Props) {
             <button
               key={p.id}
               onClick={() => onSelect(p.id)}
-              className={`w-full flex items-start gap-4 p-4 rounded-xl border text-left transition-all ${
+              className={`w-full flex items-start gap-4 p-3 rounded-xl border text-left transition-all ${
                 active
                   ? 'border-violet-500/60 bg-violet-500/10'
                   : 'border-white/10 bg-white/[0.02] hover:border-white/20'

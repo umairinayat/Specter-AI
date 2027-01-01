@@ -5,6 +5,7 @@ import {
   Upload, X, Save, Loader2, AlertCircle
 } from 'lucide-react'
 import type { Playbook } from '../../../shared/types'
+import { extractPdfText } from '../lib/pdf-text'
 
 export default function Playbooks() {
   const [playbooks, setPlaybooks] = useState<Playbook[]>([])
@@ -87,38 +88,6 @@ export default function Playbooks() {
   const [uploadError, setUploadError] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
 
-  /**
-   * Extract text from a PDF file using pdfjs-dist.
-   */
-  const extractPdfText = useCallback(async (file: File): Promise<string> => {
-    const pdfjsLib = await import('pdfjs-dist')
-
-    // Disable the worker — runs on the main thread (fine for small-medium PDFs in Electron)
-    pdfjsLib.GlobalWorkerOptions.workerSrc = ''
-
-    const arrayBuffer = await file.arrayBuffer()
-    const pdf = await pdfjsLib.getDocument({
-      data: arrayBuffer,
-      useWorkerFetch: false,
-      isEvalSupported: false,
-      useSystemFonts: true
-    }).promise
-
-    const pageTexts: string[] = []
-    for (let i = 1; i <= pdf.numPages; i++) {
-      const page = await pdf.getPage(i)
-      const textContent = await page.getTextContent()
-      const pageText = textContent.items
-        .map((item) => ('str' in item ? (item as { str: string }).str : ''))
-        .join(' ')
-      if (pageText.trim()) {
-        pageTexts.push(pageText.trim())
-      }
-    }
-
-    return pageTexts.join('\n\n')
-  }, [])
-
   const handleFileUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (!file) return
@@ -162,7 +131,7 @@ export default function Playbooks() {
 
     // Reset input
     if (fileInputRef.current) fileInputRef.current.value = ''
-  }, [name, extractPdfText])
+  }, [name])
 
   return (
     <div className="space-y-6 animate-fade-in">

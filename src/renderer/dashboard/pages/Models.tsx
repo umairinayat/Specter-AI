@@ -1,26 +1,24 @@
-// Models page — select AI model for OpenRouter, OpenAI API, or Codex Plan
+// Models page — choose the AI and its model: an API key or a subscription
 import { useState, useEffect, useCallback } from 'react'
 import {
   Cpu, Search, Check, DollarSign, Hash,
-  Loader2, RefreshCw, Star, ChevronDown, ChevronUp
+  Loader2, RefreshCw, Star, ChevronDown, ChevronUp, Zap, ToggleLeft, ToggleRight
 } from 'lucide-react'
-import { DEFAULT_SETTINGS } from '../../../shared/constants'
-
-type AiProvider = 'openrouter' | 'openai' | 'codex'
+import { DEFAULT_SETTINGS, MODEL_SETTINGS } from '../../../shared/constants'
+import { isSubscription, pickModel, type AiProvider, type SubscriptionModel } from '../../../shared/subscriptions'
+import ProviderPicker, { providerLabel } from '../../shared/ProviderPicker'
+import SubscriptionCard from '../../shared/SubscriptionCard'
 
 interface Model {
   id: string
   name: string
-  pricing: { prompt: string; completion: string }
+  /** Missing for a subscription: the plan covers it. */
+  pricing?: { prompt: string; completion: string }
   context_length: number
   description?: string
+  /** False when screenshots cannot be sent to this model. */
+  images?: boolean
 }
-
-const PROVIDERS: Array<{ value: AiProvider; label: string; desc: string }> = [
-  { value: 'openrouter', label: 'OpenRouter', desc: 'API key' },
-  { value: 'openai', label: 'OpenAI API', desc: 'GPT credits' },
-  { value: 'codex', label: 'Codex Plan', desc: 'ChatGPT login' }
-]
 
 const OPENROUTER_RECOMMENDED_MODELS = [
   'google/gemini-3-flash-preview',
@@ -33,15 +31,11 @@ const OPENROUTER_RECOMMENDED_MODELS = [
 ]
 
 const OPENAI_RECOMMENDED_MODELS = [
+  'gpt-6.2-sol',
   'gpt-5.5',
   'gpt-5.4',
   'gpt-5.4-mini',
   'gpt-5.4-nano'
-]
-
-const CODEX_RECOMMENDED_MODELS = [
-  'gpt-5.4',
-  'gpt-5.3-codex'
 ]
 
 const OPENROUTER_DEFAULT_MODELS: Model[] = [
@@ -98,11 +92,18 @@ const OPENROUTER_DEFAULT_MODELS: Model[] = [
 
 const OPENAI_MODELS: Model[] = [
   {
+    id: 'gpt-6.2-sol',
+    name: 'GPT-6.2 Sol',
+    pricing: { prompt: '0.000002', completion: '0.00001' },
+    context_length: 1050000,
+    description: 'Newer everyday model for coding and hard questions; thinks briefly before answering'
+  },
+  {
     id: 'gpt-5.5',
     name: 'GPT-5.5',
     pricing: { prompt: '0.000005', completion: '0.00003' },
     context_length: 1050000,
-    description: 'Latest flagship model for complex reasoning and coding'
+    description: 'Older flagship model for complex reasoning and coding'
   },
   {
     id: 'gpt-5.5-pro',
@@ -141,56 +142,23 @@ const OPENAI_MODELS: Model[] = [
   }
 ]
 
-const CODEX_MODELS: Model[] = [
-  {
-    id: 'gpt-5.4',
-    name: 'GPT-5.4',
-    pricing: { prompt: '0', completion: '0' },
-    context_length: 0,
-    description: 'Compatible Codex model for the currently installed CLI'
-  },
-  {
-    id: 'gpt-5.3-codex',
-    name: 'GPT-5.3 Codex',
-    pricing: { prompt: '0', completion: '0' },
-    context_length: 0,
-    description: 'Agentic coding model for Codex workflows'
-  },
-  {
-    id: 'gpt-5.5',
-    name: 'GPT-5.5',
-    pricing: { prompt: '0', completion: '0' },
-    context_length: 0,
-    description: 'Requires a current Codex CLI version'
-  }
-]
-
-function modelSettingKey(provider: AiProvider): 'selectedModel' | 'openaiModel' | 'codexModel' {
-  if (provider === 'openai') return 'openaiModel'
-  if (provider === 'codex') return 'codexModel'
-  return 'selectedModel'
+function fastModelSettingKey(provider: AiProvider): 'openrouterFastModel' | 'openaiFastModel' {
+  return provider === 'openai' ? 'openaiFastModel' : 'openrouterFastModel'
 }
 
-function defaultModelFor(provider: AiProvider): string {
-  if (provider === 'openai') return DEFAULT_SETTINGS.openaiModel
-  if (provider === 'codex') return DEFAULT_SETTINGS.codexModel
-  return DEFAULT_SETTINGS.selectedModel
-}
-
-function modelsFor(provider: AiProvider, fetchedModels: Model[]): Model[] {
+function modelsFor(provider: AiProvider, fetchedModels: Model[], planModels: SubscriptionModel[]): Model[] {
+  if (isSubscription(provider)) return planModels.map((model) => ({ ...model, context_length: 0 }))
   if (provider === 'openai') return OPENAI_MODELS
-  if (provider === 'codex') return CODEX_MODELS
   return fetchedModels.length > 0 ? fetchedModels : OPENROUTER_DEFAULT_MODELS
 }
 
-function recommendedFor(provider: AiProvider): string[] {
+function recommendedFor(provider: AiProvider, planModels: SubscriptionModel[]): string[] {
+  if (isSubscription(provider)) return planModels.filter((model) => model.isDefault).map((model) => model.id)
   if (provider === 'openai') return OPENAI_RECOMMENDED_MODELS
-  if (provider === 'codex') return CODEX_RECOMMENDED_MODELS
   return OPENROUTER_RECOMMENDED_MODELS
 }
 
-function formatPrice(price: string, provider: AiProvider): string {
-  if (provider === 'codex') return 'Plan'
+function formatPrice(price: string): string {
   const num = parseFloat(price)
   if (num === 0) return 'Free'
   return `$${(num * 1000000).toFixed(2)}/M`
@@ -206,28 +174,77 @@ function formatContextLength(len: number): string {
 export default function Models() {
   const [aiProvider, setAiProvider] = useState<AiProvider>('openrouter')
   const [models, setModels] = useState<Model[]>([])
+  // Both belong to one plan, so they never show for another one.
+  const [plan, setPlan] = useState<{ provider: AiProvider; models: SubscriptionModel[] } | null>(null)
+  const [signedInTo, setSignedInTo] = useState<AiProvider | null>(null)
+  const signedIn = signedInTo === aiProvider
+  const planModels = plan?.provider === aiProvider ? plan.models : []
   const [selectedModel, setSelectedModel] = useState('')
+  const [smartRouting, setSmartRouting] = useState(false)
+  const [fastModel, setFastModel] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [showAll, setShowAll] = useState(false)
   const [saving, setSaving] = useState(false)
 
-  const loadCurrentModel = useCallback(async () => {
-    try {
-      const provider = await window.specterAPI.getSetting<AiProvider>('aiProvider') || 'openrouter'
-      const key = modelSettingKey(provider)
-      const model = await window.specterAPI.getSetting<string>(key)
-      setAiProvider(provider)
-      setSelectedModel(model || defaultModelFor(provider))
-    } catch (err) {
-      console.error('Failed to load current model:', err)
-    }
+  /** Show a provider with its models. Set together, so one provider never shows or saves another's model. */
+  const showProvider = useCallback(async (provider: AiProvider) => {
+    const fastKey = fastModelSettingKey(provider)
+    const [model, fast, routing] = await Promise.all([
+      window.specterAPI.getSetting<string>(MODEL_SETTINGS[provider]),
+      window.specterAPI.getSetting<string>(fastKey),
+      window.specterAPI.getSetting<boolean>('smartRouting')
+    ])
+    setAiProvider(provider)
+    setSelectedModel(model || DEFAULT_SETTINGS[MODEL_SETTINGS[provider]])
+    setFastModel(fast || DEFAULT_SETTINGS[fastKey])
+    setSmartRouting(!!routing)
   }, [])
 
   useEffect(() => {
-    loadCurrentModel()
-  }, [loadCurrentModel])
+    window.specterAPI.getSetting<AiProvider>('aiProvider')
+      .then((provider) => showProvider(provider || 'openrouter'))
+      .catch((err) => console.error('Failed to load current model:', err))
+  }, [showProvider])
+
+  // A subscription's models come from the plan itself, so they are read after signing in.
+  useEffect(() => {
+    if (!isSubscription(aiProvider) || !signedIn) {
+      setPlan(null)
+      return
+    }
+    let current = true
+    setLoading(true)
+    window.specterAPI.subscriptionModels(aiProvider)
+      .then((list) => { if (current) setPlan({ provider: aiProvider, models: list }) })
+      .catch((err: unknown) => { if (current) setError(err instanceof Error ? err.message : String(err)) })
+      .finally(() => { if (current) setLoading(false) })
+    return () => {
+      current = false
+      setLoading(false)
+    }
+  }, [aiProvider, signedIn])
+
+  const toggleRouting = useCallback(async () => {
+    setError(null)
+    try {
+      await window.specterAPI.setSetting('smartRouting', !smartRouting)
+      setSmartRouting(!smartRouting)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save smart routing.')
+    }
+  }, [smartRouting])
+
+  const saveFastModel = useCallback(async (model: string) => {
+    setError(null)
+    try {
+      await window.specterAPI.setSetting(fastModelSettingKey(aiProvider), model)
+      setFastModel(model)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save the fast model.')
+    }
+  }, [aiProvider])
 
   const handleSelectProvider = useCallback(async (provider: AiProvider) => {
     setSaving(true)
@@ -237,16 +254,13 @@ export default function Models() {
     setModels([])
     try {
       await window.specterAPI.setSetting('aiProvider', provider)
-      const key = modelSettingKey(provider)
-      const model = await window.specterAPI.getSetting<string>(key)
-      setAiProvider(provider)
-      setSelectedModel(model || defaultModelFor(provider))
+      await showProvider(provider)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to switch provider.')
     } finally {
       setSaving(false)
     }
-  }, [])
+  }, [showProvider])
 
   const fetchModels = useCallback(async () => {
     if (aiProvider !== 'openrouter') return
@@ -265,21 +279,23 @@ export default function Models() {
   const handleSelectModel = useCallback(async (modelId: string) => {
     setSaving(true)
     try {
-      await window.specterAPI.setSetting(modelSettingKey(aiProvider), modelId)
+      await window.specterAPI.setSetting(MODEL_SETTINGS[aiProvider], modelId)
       setSelectedModel(modelId)
     } catch (err) {
-      console.error('Failed to save model:', err)
+      setError(err instanceof Error ? err.message : 'Failed to save the model.')
     } finally {
       setSaving(false)
     }
   }, [aiProvider])
 
-  const provider = PROVIDERS.find((p) => p.value === aiProvider) || PROVIDERS[0]
-  const displayModels = modelsFor(aiProvider, models)
-  const recommendedModels = recommendedFor(aiProvider)
+  const isPlan = isSubscription(aiProvider)
+  const displayModels = modelsFor(aiProvider, models, planModels)
+  const recommendedModels = recommendedFor(aiProvider, planModels)
+  // A saved model the plan no longer offers is replaced by the plan's default.
+  const activeModel = isPlan ? pickModel(planModels, selectedModel)?.id : selectedModel
 
   const filteredModels = displayModels.filter((m) => {
-    if (!searchQuery) return showAll || recommendedModels.includes(m.id)
+    if (!searchQuery) return showAll || isPlan || recommendedModels.includes(m.id)
     const q = searchQuery.toLowerCase()
     return (
       m.id.toLowerCase().includes(q) ||
@@ -295,43 +311,75 @@ export default function Models() {
     return a.name.localeCompare(b.name)
   })
 
-  const canShowAll = !searchQuery && displayModels.some((model) => !recommendedModels.includes(model.id))
+  const canShowAll = !searchQuery && !isPlan && displayModels.some((model) => !recommendedModels.includes(model.id))
 
   return (
     <div className="space-y-6 animate-fade-in">
       <div>
         <h2 className="text-xl font-semibold text-white/90">AI Models</h2>
         <p className="text-sm text-white/40 mt-1">
-          Choose which {provider.label} model powers your AI assistant
+          Choose which {providerLabel(aiProvider)} model powers your AI assistant
         </p>
       </div>
 
-      <div className="flex gap-2">
-        {PROVIDERS.map((item) => (
-          <button
-            key={item.value}
-            onClick={() => handleSelectProvider(item.value)}
-            disabled={saving}
-            className={`flex-1 px-3 py-2.5 rounded-xl text-sm transition-colors text-left ${
-              aiProvider === item.value
-                ? 'bg-violet-500/20 text-violet-300 border border-violet-500/30'
-                : 'bg-white/5 text-white/40 border border-white/10 hover:border-white/20'
-            }`}
-          >
-            <div className="font-medium">{item.label}</div>
-            <div className="text-[10px] text-white/20 mt-0.5">{item.desc}</div>
-          </button>
-        ))}
-      </div>
+      <ProviderPicker value={aiProvider} onChange={handleSelectProvider} disabled={saving} />
+
+      {isPlan && <SubscriptionCard key={aiProvider} provider={aiProvider} onStatus={(ok) => setSignedInTo(ok ? aiProvider : null)} />}
 
       {/* Current model */}
-      <div className="px-4 py-3 rounded-xl bg-violet-500/10 border border-violet-500/20">
-        <div className="flex items-center gap-2">
-          <Check className="w-4 h-4 text-violet-400" />
-          <span className="text-sm text-white/60">Active model:</span>
-          <span className="text-sm text-violet-300 font-medium">{selectedModel}</span>
+      {activeModel && (
+        <div className="px-4 py-3 rounded-xl bg-violet-500/10 border border-violet-500/20">
+          <div className="flex items-center gap-2">
+            <Check className="w-4 h-4 text-violet-400" />
+            <span className="text-sm text-white/60">Active model:</span>
+            <span className="text-sm text-violet-300 font-medium">{activeModel}</span>
+          </div>
         </div>
-      </div>
+      )}
+
+      {/* Smart routing */}
+      {!isPlan && (
+        <div className="px-4 py-3 rounded-xl bg-white/[0.02] border border-white/5 space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Zap className="w-4 h-4 text-violet-400 mt-0.5 shrink-0" />
+              <div>
+                <p className="text-sm text-white/70">Smart routing</p>
+                <p className="text-xs text-white/30 mt-0.5">
+                  A fast model answers normal questions. Hard ones, such as coding or close choices, go to your active model.
+                </p>
+              </div>
+            </div>
+            <button
+              onClick={toggleRouting}
+              className="p-1 text-white/30 hover:text-white/60 shrink-0"
+              title={smartRouting ? 'Turn off smart routing' : 'Turn on smart routing'}
+            >
+              {smartRouting ? <ToggleRight className="w-6 h-6 text-violet-400" /> : <ToggleLeft className="w-6 h-6" />}
+            </button>
+          </div>
+          {smartRouting && (
+            <div className="space-y-2">
+              <label className="flex items-center gap-2 text-xs text-white/40">
+                Fast model
+                <select
+                  value={fastModel}
+                  onChange={(e) => saveFastModel(e.target.value)}
+                  className="flex-1 bg-[#1a1a24] border border-white/10 rounded-lg px-2 py-1.5 text-xs text-white/80 focus:outline-none"
+                >
+                  {!displayModels.some((m) => m.id === fastModel) && <option value={fastModel}>{fastModel}</option>}
+                  {displayModels.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+                </select>
+              </label>
+              <p className={`text-xs ${fastModel === selectedModel ? 'text-amber-300' : 'text-white/30'}`}>
+                {fastModel === selectedModel
+                  ? 'The fast model and active model are the same, so nothing is routed. Pick a stronger active model below.'
+                  : `Normal: ${fastModel} · Hard: ${selectedModel}`}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Search + Fetch */}
       <div className="flex gap-2">
@@ -374,9 +422,9 @@ export default function Models() {
       {/* Model list */}
       <div className="space-y-2">
         {sortedModels.map((model) => {
-          const isSelected = selectedModel === model.id
+          const isSelected = activeModel === model.id
           const isRecommended = recommendedModels.includes(model.id)
-          const isFree = aiProvider !== 'codex' && parseFloat(model.pricing.prompt) === 0 && parseFloat(model.pricing.completion) === 0
+          const isFree = !!model.pricing && parseFloat(model.pricing.prompt) === 0 && parseFloat(model.pricing.completion) === 0
 
           return (
             <button
@@ -417,14 +465,21 @@ export default function Models() {
                 </div>
 
                 <div className="flex items-center gap-4 shrink-0 text-xs text-white/30">
-                  <div className="flex items-center gap-1" title={aiProvider === 'codex' ? 'Uses Codex plan' : 'Input price per 1M tokens'}>
-                    <DollarSign className="w-3 h-3" />
-                    <span>{formatPrice(model.pricing.prompt, aiProvider)}</span>
-                  </div>
-                  <div className="flex items-center gap-1" title="Context length">
-                    <Hash className="w-3 h-3" />
-                    <span>{formatContextLength(model.context_length)}</span>
-                  </div>
+                  {model.images === false && <span>Text only</span>}
+                  {model.pricing ? (
+                    <>
+                      <div className="flex items-center gap-1" title="Input price per 1M tokens">
+                        <DollarSign className="w-3 h-3" />
+                        <span>{formatPrice(model.pricing.prompt)}</span>
+                      </div>
+                      <div className="flex items-center gap-1" title="Context length">
+                        <Hash className="w-3 h-3" />
+                        <span>{formatContextLength(model.context_length)}</span>
+                      </div>
+                    </>
+                  ) : (
+                    <span>In your plan</span>
+                  )}
                 </div>
               </div>
             </button>
@@ -456,7 +511,9 @@ export default function Models() {
         <div className="text-center py-8">
           <Cpu className="w-8 h-8 text-white/10 mx-auto mb-3" />
           <p className="text-white/30 text-sm">
-            {searchQuery ? 'No models match your search' : 'No models available'}
+            {searchQuery ? 'No models match your search'
+              : loading ? 'Loading models...'
+                : isPlan && !signedIn ? 'Sign in to see your models' : 'No models available'}
           </p>
         </div>
       )}

@@ -1,5 +1,8 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { IPC_CHANNELS } from '../shared/ipc-channels'
+import type { HistoryMessage } from '../services/prompt-messages'
+import type { Speaker } from '../services/transcript'
+import type { SignInPage, SubscriptionModel, SubscriptionProvider, SubscriptionStatus } from '../shared/subscriptions'
 
 export interface StreamChunkData {
   requestId: string
@@ -18,6 +21,8 @@ export interface StreamDoneData {
 export interface StreamErrorData {
   requestId: string
   error: string
+  /** The message already tells the user what to do, so show it as it is. */
+  readable?: boolean
 }
 
 export interface AIQueryOptions {
@@ -25,11 +30,15 @@ export interface AIQueryOptions {
   requestId?: string
   /** Base64 screenshot captured by the overlay — sent as-is, never recaptured. */
   screenshot?: string
+  /** 'voice' when the question was transcribed from speech. */
+  questionSource?: 'typed' | 'voice'
+  /** Speech surrounding a spoken question. */
+  heardSegment?: string
 }
 
 export interface SpecterAPI {
   // AI
-  queryAI: (query: string, includeScreen: boolean, includeAudio: boolean, messageHistory?: Array<{ role: string; content: string }>, options?: AIQueryOptions) => void
+  queryAI: (query: string, includeScreen: boolean, includeAudio: boolean, messageHistory?: HistoryMessage[], options?: AIQueryOptions) => void
   cancelAI: () => void
   onStreamChunk: (callback: (data: StreamChunkData) => void) => () => void
   onStreamDone: (callback: (data: StreamDoneData) => void) => () => void
@@ -42,7 +51,7 @@ export interface SpecterAPI {
 
   // Audio — recording is handled in renderer via MediaRecorder
   checkAudioConfig: () => Promise<{ configured: boolean; provider: string; error?: string }>
-  sendAudioForTranscription: (audioData: ArrayBuffer, mimeType: string) => Promise<string>
+  sendAudioForTranscription: (audioData: ArrayBuffer, mimeType: string, speaker?: Speaker) => Promise<string>
   clearTranscript: () => void
   onTranscript: (callback: (text: string) => void) => () => void
   onAudioStatus: (callback: (status: { isRecording: boolean; duration: number; error?: string }) => void) => () => void
@@ -54,6 +63,16 @@ export interface SpecterAPI {
 
   // Models
   fetchModels: () => Promise<Array<{ id: string; name: string; pricing: { prompt: string; completion: string }; context_length: number }>>
+
+  // Subscriptions
+  subscriptionStatus: (provider: SubscriptionProvider) => Promise<SubscriptionStatus>
+  /** Opens the sign-in page in the browser. Resolves when the user has signed in. */
+  subscriptionLogin: (provider: SubscriptionProvider) => Promise<void>
+  /** The address of the sign-in page, when the program reports it during a sign-in. */
+  onSubscriptionSignInPage: (callback: (page: SignInPage) => void) => () => void
+  cancelSubscriptionLogin: (provider: SubscriptionProvider) => Promise<void>
+  subscriptionLogout: (provider: SubscriptionProvider) => Promise<void>
+  subscriptionModels: (provider: SubscriptionProvider) => Promise<SubscriptionModel[]>
 
   // Hotkeys
   onHotkeyAskAI: (callback: () => void) => () => void
@@ -68,8 +87,8 @@ export interface SpecterAPI {
   openDashboard: () => void
 
   // Conversations
-  listConversations: () => Promise<Array<{ id: string; title: string; messages: Array<{ id: string; role: string; content: string; timestamp: number; tokenCount?: number; cost?: number }>; model: string; createdAt: number; updatedAt: number }>>
-  saveConversation: (conversation: { id: string; title: string; messages: Array<{ id: string; role: string; content: string; timestamp: number; tokenCount?: number; cost?: number }>; model: string; createdAt: number; updatedAt: number }) => Promise<void>
+  listConversations: () => Promise<Array<{ id: string; title: string; messages: Array<{ id: string; role: string; content: string; timestamp: number; tokenCount?: number; cost?: number; model?: string }>; model: string; createdAt: number; updatedAt: number }>>
+  saveConversation: (conversation: { id: string; title: string; messages: Array<{ id: string; role: string; content: string; timestamp: number; tokenCount?: number; cost?: number; model?: string }>; model: string; createdAt: number; updatedAt: number }) => Promise<void>
   deleteConversation: (id: string) => void
   clearConversations: () => void
 
@@ -85,7 +104,6 @@ export interface SpecterAPI {
 
   // Onboarding
   completeOnboarding: (skipped?: boolean) => void
-  checkCodex: () => Promise<{ installed: boolean; loggedInHint: boolean }>
 
   // Updates
   onUpdateStatus: (callback: (data: { version: string; ready: boolean }) => void) => () => void
@@ -130,6 +148,16 @@ function isAudioStatus(v: unknown): v is { isRecording: boolean; duration: numbe
   return typeof s.isRecording === 'boolean' && typeof s.duration === 'number'
 }
 
+/** Electron puts the channel name in front of error messages; users should only see the message. */
+async function invokeReadable<T>(channel: string, ...args: unknown[]): Promise<T> {
+  try {
+    return await ipcRenderer.invoke(channel, ...args)
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err)
+    throw new Error(message.replace(/^Error invoking remote method '[^']*': (?:\w*Error: )?/, ''))
+  }
+}
+
 const api: SpecterAPI = {
   // AI
   queryAI: (query, includeScreen, includeAudio, messageHistory, options) => {
@@ -140,7 +168,9 @@ const api: SpecterAPI = {
       includeAudio: !!includeAudio,
       messageHistory: messageHistory || [],
       requestId: typeof options?.requestId === 'string' ? options.requestId.slice(0, 128) : '',
-      screenshot: typeof options?.screenshot === 'string' ? options.screenshot : undefined
+      screenshot: typeof options?.screenshot === 'string' ? options.screenshot : undefined,
+      questionSource: options?.questionSource === 'voice' ? 'voice' : 'typed',
+      heardSegment: typeof options?.heardSegment === 'string' ? options.heardSegment.slice(-5000) : undefined
     })
   },
   cancelAI: () => {
@@ -183,9 +213,9 @@ const api: SpecterAPI = {
   checkAudioConfig: () => {
     return ipcRenderer.invoke(IPC_CHANNELS.AUDIO_CHECK_CONFIG) as Promise<{ configured: boolean; provider: string; error?: string }>
   },
-  sendAudioForTranscription: (audioData: ArrayBuffer, mimeType: string) => {
+  sendAudioForTranscription: (audioData: ArrayBuffer, mimeType: string, speaker?: Speaker) => {
     if (typeof mimeType !== 'string') mimeType = 'audio/webm;codecs=opus'
-    return ipcRenderer.invoke(IPC_CHANNELS.AUDIO_TRANSCRIBE, audioData, mimeType) as Promise<string>
+    return ipcRenderer.invoke(IPC_CHANNELS.AUDIO_TRANSCRIBE, audioData, mimeType, speaker) as Promise<string>
   },
   clearTranscript: () => {
     ipcRenderer.send(IPC_CHANNELS.TRANSCRIPT_CLEAR)
@@ -218,6 +248,18 @@ const api: SpecterAPI = {
 
   // Models
   fetchModels: () => ipcRenderer.invoke(IPC_CHANNELS.MODELS_FETCH),
+
+  // Subscriptions
+  subscriptionStatus: (provider) => invokeReadable(IPC_CHANNELS.SUBSCRIPTION_STATUS, provider),
+  subscriptionLogin: (provider) => invokeReadable(IPC_CHANNELS.SUBSCRIPTION_LOGIN, provider),
+  onSubscriptionSignInPage: (callback) => {
+    const handler = (_event: Electron.IpcRendererEvent, page: SignInPage) => callback(page)
+    ipcRenderer.on(IPC_CHANNELS.SUBSCRIPTION_SIGN_IN_PAGE, handler)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.SUBSCRIPTION_SIGN_IN_PAGE, handler)
+  },
+  cancelSubscriptionLogin: (provider) => invokeReadable(IPC_CHANNELS.SUBSCRIPTION_CANCEL_LOGIN, provider),
+  subscriptionLogout: (provider) => invokeReadable(IPC_CHANNELS.SUBSCRIPTION_LOGOUT, provider),
+  subscriptionModels: (provider) => invokeReadable(IPC_CHANNELS.SUBSCRIPTION_MODELS, provider),
 
   // Hotkeys
   onHotkeyAskAI: (callback) => {
@@ -301,9 +343,6 @@ const api: SpecterAPI = {
   // Onboarding
   completeOnboarding: (skipped) => {
     ipcRenderer.send(IPC_CHANNELS.ONBOARDING_COMPLETE, skipped === true)
-  },
-  checkCodex: () => {
-    return ipcRenderer.invoke(IPC_CHANNELS.ONBOARDING_CHECK_CODEX) as Promise<{ installed: boolean; loggedInHint: boolean }>
   },
 
   // Updates

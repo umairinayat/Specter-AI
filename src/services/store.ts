@@ -2,8 +2,9 @@
 // API keys are encrypted via Electron safeStorage (OS keychain / DPAPI)
 import Store from 'electron-store'
 import { safeStorage } from 'electron'
-import { DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT } from '../shared/constants'
+import { DEFAULT_SETTINGS, DEFAULT_SYSTEM_PROMPT, INTERVIEW_LIMITS } from '../shared/constants'
 import type { UserSettings, Conversation } from '../shared/types'
+import { AI_PROVIDERS, type AiProvider } from '../shared/subscriptions'
 
 // --- Sensitive key handling via safeStorage ---
 // These keys are stored as base64-encoded safeStorage-encrypted blobs,
@@ -43,14 +44,22 @@ function decryptSensitive(stored: string): string {
 
 // --- Settings value validation ---
 
+/** Model ids of a subscription come from its own list; empty means the plan's default. */
+const isPlanModel = (v: unknown): boolean => typeof v === 'string' && v.length <= 200
+
 const SETTINGS_KEY_VALIDATORS: Record<string, (value: unknown) => boolean> = {
-  aiProvider: (v) => typeof v === 'string' && ['openrouter', 'openai', 'codex'].includes(v),
+  aiProvider: (v) => AI_PROVIDERS.includes(v as AiProvider),
   openrouterApiKey: (v) => typeof v === 'string' && v.length <= 500,
   openaiApiKey: (v) => typeof v === 'string' && v.length <= 500,
   whisperApiKey: (v) => typeof v === 'string' && v.length <= 500,
   selectedModel: (v) => typeof v === 'string' && v.length <= 200 && /^[a-zA-Z0-9/_.:@-]+$/.test(v),
   openaiModel: (v) => typeof v === 'string' && v.length <= 100 && /^[a-zA-Z0-9_.:-]+$/.test(v),
-  codexModel: (v) => typeof v === 'string' && v.length <= 100 && /^[a-zA-Z0-9_.:-]+$/.test(v),
+  smartRouting: (v) => typeof v === 'boolean',
+  openrouterFastModel: (v) => typeof v === 'string' && v.length <= 200 && /^[a-zA-Z0-9/_.:@-]+$/.test(v),
+  openaiFastModel: (v) => typeof v === 'string' && v.length <= 100 && /^[a-zA-Z0-9_.:-]+$/.test(v),
+  codexModel: isPlanModel,
+  antigravityModel: isPlanModel,
+  grokModel: isPlanModel,
   overlayOpacity: (v) => typeof v === 'number' && v >= 0.3 && v <= 1.0,
   overlayPosition: (v) =>
     typeof v === 'object' && v !== null &&
@@ -76,15 +85,18 @@ const SETTINGS_KEY_VALIDATORS: Record<string, (value: unknown) => boolean> = {
   whisperProvider: (v) => typeof v === 'string' && ['groq', 'openai', 'custom'].includes(v),
   whisperApiUrl: (v) => typeof v === 'string' && v.length <= 500,
   whisperModel: (v) => typeof v === 'string' && v.length <= 200,
+  listenTo: (v) => v === 'system' || v === 'mic' || v === 'both',
   autoHideDelay: (v) => typeof v === 'number' && v >= 0 && v <= 300,
   smartCrop: (v) => typeof v === 'boolean',
   onboardingComplete: (v) => typeof v === 'boolean',
   interviewCompany: (v) => typeof v === 'string' && v.length <= 500,
   interviewRole: (v) => typeof v === 'string' && v.length <= 500,
-  jobDescription: (v) => typeof v === 'string' && v.length <= 20000,
-  resumeText: (v) => typeof v === 'string' && v.length <= 20000,
+  jobDescription: (v) => typeof v === 'string' && v.length <= INTERVIEW_LIMITS.jobDescription,
+  resumeText: (v) => typeof v === 'string' && v.length <= INTERVIEW_LIMITS.resumeText,
+  interviewInstructions: (v) => typeof v === 'string' && v.length <= INTERVIEW_LIMITS.interviewInstructions,
   interviewMode: (v) => typeof v === 'boolean',
-  autoAnswer: (v) => typeof v === 'boolean'
+  autoAnswer: (v) => typeof v === 'boolean',
+  autoAnswerOn: (v) => v === 'question' || v === 'pause'
 }
 
 /** Returns the set of allowed settings keys */
@@ -145,6 +157,11 @@ const schema = {
   openaiApiKey: { type: 'string' as const, default: DEFAULT_SETTINGS.openaiApiKey },
   openaiModel: { type: 'string' as const, default: DEFAULT_SETTINGS.openaiModel },
   codexModel: { type: 'string' as const, default: DEFAULT_SETTINGS.codexModel },
+  antigravityModel: { type: 'string' as const, default: DEFAULT_SETTINGS.antigravityModel },
+  grokModel: { type: 'string' as const, default: DEFAULT_SETTINGS.grokModel },
+  smartRouting: { type: 'boolean' as const, default: DEFAULT_SETTINGS.smartRouting },
+  openrouterFastModel: { type: 'string' as const, default: DEFAULT_SETTINGS.openrouterFastModel },
+  openaiFastModel: { type: 'string' as const, default: DEFAULT_SETTINGS.openaiFastModel },
   overlayOpacity: { type: 'number' as const, default: DEFAULT_SETTINGS.overlayOpacity, minimum: 0.3, maximum: 1.0 },
   overlayPosition: {
     type: 'object' as const,
@@ -178,6 +195,7 @@ const schema = {
   whisperApiKey: { type: 'string' as const, default: DEFAULT_SETTINGS.whisperApiKey },
   whisperApiUrl: { type: 'string' as const, default: DEFAULT_SETTINGS.whisperApiUrl },
   whisperModel: { type: 'string' as const, default: DEFAULT_SETTINGS.whisperModel },
+  listenTo: { type: 'string' as const, default: DEFAULT_SETTINGS.listenTo },
   autoHideDelay: { type: 'number' as const, default: DEFAULT_SETTINGS.autoHideDelay },
   smartCrop: { type: 'boolean' as const, default: DEFAULT_SETTINGS.smartCrop },
   onboardingComplete: { type: 'boolean' as const, default: DEFAULT_SETTINGS.onboardingComplete },
@@ -185,8 +203,10 @@ const schema = {
   interviewRole: { type: 'string' as const, default: DEFAULT_SETTINGS.interviewRole },
   jobDescription: { type: 'string' as const, default: DEFAULT_SETTINGS.jobDescription },
   resumeText: { type: 'string' as const, default: DEFAULT_SETTINGS.resumeText },
+  interviewInstructions: { type: 'string' as const, default: DEFAULT_SETTINGS.interviewInstructions },
   interviewMode: { type: 'boolean' as const, default: DEFAULT_SETTINGS.interviewMode },
-  autoAnswer: { type: 'boolean' as const, default: DEFAULT_SETTINGS.autoAnswer }
+  autoAnswer: { type: 'boolean' as const, default: DEFAULT_SETTINGS.autoAnswer },
+  autoAnswerOn: { type: 'string' as const, default: DEFAULT_SETTINGS.autoAnswerOn }
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -275,6 +295,11 @@ export function getAllSettings(): UserSettings {
     openaiApiKey: decryptSensitive(s.get('openaiApiKey') as string),
     openaiModel: s.get('openaiModel') as string,
     codexModel: s.get('codexModel') as string,
+    antigravityModel: s.get('antigravityModel') as string,
+    grokModel: s.get('grokModel') as string,
+    smartRouting: s.get('smartRouting') as boolean,
+    openrouterFastModel: s.get('openrouterFastModel') as string,
+    openaiFastModel: s.get('openaiFastModel') as string,
     overlayOpacity: s.get('overlayOpacity') as number,
     overlayPosition: s.get('overlayPosition') as { x: number; y: number },
     overlaySize: s.get('overlaySize') as { width: number; height: number },
@@ -289,6 +314,7 @@ export function getAllSettings(): UserSettings {
     whisperApiKey: decryptSensitive(s.get('whisperApiKey') as string),
     whisperApiUrl: s.get('whisperApiUrl') as string,
     whisperModel: s.get('whisperModel') as string,
+    listenTo: s.get('listenTo') as UserSettings['listenTo'],
     autoHideDelay: s.get('autoHideDelay') as number,
     smartCrop: s.get('smartCrop') as boolean,
     onboardingComplete: s.get('onboardingComplete') as boolean,
@@ -296,8 +322,10 @@ export function getAllSettings(): UserSettings {
     interviewRole: (s.get('interviewRole') as string) || '',
     jobDescription: (s.get('jobDescription') as string) || '',
     resumeText: (s.get('resumeText') as string) || '',
+    interviewInstructions: (s.get('interviewInstructions') as string) || '',
     interviewMode: (s.get('interviewMode') as boolean) || false,
-    autoAnswer: (s.get('autoAnswer') as boolean) || false
+    autoAnswer: (s.get('autoAnswer') as boolean) || false,
+    autoAnswerOn: s.get('autoAnswerOn') as UserSettings['autoAnswerOn']
   }
 }
 
