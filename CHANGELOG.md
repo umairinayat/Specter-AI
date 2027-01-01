@@ -2,7 +2,7 @@
 
 All notable changes to Specter AI are documented in this file.
 
-## [Unreleased]
+## [1.6.0] - 2027-01-02
 
 ### Added
 - Sign in with a subscription instead of an API key: ChatGPT, Antigravity (Google AI plan), and Cursor / Grok Build. Choose from the models of that plan, and send screenshots to them. Specter runs each company's own program, which has to be installed and keeps the sign-in; Specter never sees a password or token
